@@ -1,0 +1,46 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# ===== 测试 / 类型检查 / 覆盖率缓存 =====
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+
+# ===== 环境变量（绝不提交密钥）=====
+.env
+.env.*
+!.env.example
+
+# ===== 数据与生成产物 =====
+data/videos/
+data/frames/
+data/transcripts/
+data/analyses/
+data/outputs/
+
+# ===== 模型与下载缓存 =====
+.cache/
+models/
+*.pt
+*.bin
+*.onnx
+
+# ===== 日志与临时文件 =====
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
