@@ -344,6 +344,16 @@ class LectureStage(SchemaBase):
     student_actions: list[str] = Field(default_factory=list, max_length=20)
     key_questions: list[str] = Field(default_factory=list, max_length=20)
     knowledge_point_ids: list[EntityId] = Field(default_factory=list)
+    focus: str = Field(
+        default="",
+        max_length=2000,
+        description="本阶段讲解重点；旧数据分析默认为空",
+    )
+    transition: str = Field(
+        default="",
+        max_length=2000,
+        description="与下一阶段的教学衔接；旧数据分析默认为空",
+    )
 
     @field_validator("knowledge_point_ids")
     @classmethod

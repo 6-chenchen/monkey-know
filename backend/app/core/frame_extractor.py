@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 try:  # 作为包导入
@@ -22,6 +25,88 @@ except ImportError:  # 直接运行脚本
 from app.core.schemas import VIDEO_ID_PATTERN
 
 _PTS_PATTERN = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+MANIFEST_NAME = "manifest.json"
+
+
+def make_frame_id(timestamp: float) -> str:
+    """稳定、可用于 URL 的帧 ID；毫秒精度避免整数秒碰撞。"""
+    return f"f{int(round(float(timestamp) * 1000)):09d}"
+
+
+def write_frame_manifest(out_dir: Path, video_id: str, frames: list[dict]) -> Path:
+    """原子写入 ``manifest.json``，只保存项目相对路径。"""
+    manifest_frames = []
+    for frame in frames:
+        timestamp = round(float(frame["timestamp"]), 3)
+        manifest_frames.append(
+            {
+                "frame_id": str(frame.get("frame_id") or make_frame_id(timestamp)),
+                "timestamp": timestamp,
+                "relative_path": str(frame["relative_path"]),
+                "video_id": video_id,
+            }
+        )
+    payload = {"video_id": video_id, "frames": manifest_frames}
+    path = Path(out_dir) / MANIFEST_NAME
+    temp_path: Path | None = None
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{MANIFEST_NAME}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        temp_path = Path(temp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+        return path
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def read_frame_manifest(frame_root: Path, video_id: str) -> list[dict] | None:
+    """读取 manifest；不存在或损坏时返回 None，由调用方安全降级。"""
+    path = Path(frame_root) / video_id / MANIFEST_NAME
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("video_id") != video_id:
+        return None
+    raw_frames = data.get("frames")
+    if not isinstance(raw_frames, list):
+        return None
+    result = []
+    for item in raw_frames:
+        if not isinstance(item, dict):
+            return None
+        try:
+            frame_id = str(item["frame_id"])
+            timestamp = float(item["timestamp"])
+            relative_path = str(item["relative_path"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not frame_id or timestamp < 0 or not relative_path:
+            return None
+        result.append(
+            {
+                "frame_id": frame_id,
+                "timestamp": round(timestamp, 3),
+                "relative_path": relative_path,
+                "video_id": video_id,
+            }
+        )
+    return result
 
 
 class FrameExtractor:
@@ -81,6 +166,13 @@ class FrameExtractor:
         except ValueError:
             raise ValueError("关键帧路径越界") from None
 
+    def _relative_to_project(self, path: Path) -> str:
+        """manifest 路径优先相对项目根；不在项目内时退回 path_root 相对路径。"""
+        try:
+            return path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+        except ValueError:
+            return self._relative_to_path_root(path)
+
     # ---------- 对外接口 ----------
     def extract(
         self, video_path: str | Path, video_id: str, duration: float
@@ -120,15 +212,40 @@ class FrameExtractor:
             self._relative_to_path_root(tmp)
             planned.append((ts, final, relative_path, tmp))
 
-        # 所有路径校验通过后才允许创建目录/清理旧帧。
+        # 所有路径校验通过后才允许创建目录；不删除已有有效帧。
         out_dir.mkdir(parents=True, exist_ok=True)
-        self._clean(out_dir)
 
         frames: list[dict] = []
+        seen_frame_ids: set[str] = set()
         kept_hashes: list[int] = []
+        for old in sorted(out_dir.glob("*.jpg")):
+            if len(frames) >= self.max_frames:
+                break
+            if not old.is_file() or old.stat().st_size <= 0:
+                continue
+            try:
+                old_timestamp = round(float(old.stem), 3)
+            except ValueError:
+                continue
+            frame_id = make_frame_id(old_timestamp)
+            if frame_id in seen_frame_ids:
+                continue
+            seen_frame_ids.add(frame_id)
+            frames.append(
+                {
+                    "frame_id": frame_id,
+                    "timestamp": old_timestamp,
+                    "path": self._relative_to_path_root(old),
+                    "relative_path": self._relative_to_project(old),
+                }
+            )
+
         for ts, final, relative_path, tmp in planned:
             if len(frames) >= self.max_frames:
                 break
+            # 已存在且非空的同秒帧是有效帧，保留而不是覆盖。
+            if final.exists() and final.is_file() and final.stat().st_size > 0:
+                continue
             if not self._grab(video, ts, tmp):
                 continue
 
@@ -141,12 +258,19 @@ class FrameExtractor:
             tmp.replace(final)
             if digest is not None:
                 kept_hashes.append(digest)
+            frame_id = make_frame_id(ts)
+            if frame_id in seen_frame_ids:
+                continue
+            seen_frame_ids.add(frame_id)
             frames.append(
                 {
-                    "timestamp": round(float(ts), 1),
+                    "frame_id": frame_id,
+                    "timestamp": round(float(ts), 3),
                     "path": relative_path,
+                    "relative_path": self._relative_to_project(final),
                 }
             )
+        write_frame_manifest(out_dir, video_id, frames)
         return frames
 
     # ---------- 候选时间点 ----------

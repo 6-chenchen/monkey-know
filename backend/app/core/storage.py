@@ -14,7 +14,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from pydantic import ValidationError
 
@@ -140,6 +140,18 @@ class AnalysisStorage:
     def exists(self, video_id: str) -> bool:
         """判断对应分析文件是否存在。"""
         return self._path_for(video_id).is_file()
+
+    def iter_documents(self) -> Iterator[AnalysisDocument]:
+        """遍历可读取的分析文件；单个损坏文件被安全跳过。"""
+        if not self.analyses_dir.is_dir():
+            return
+        for path in sorted(self.analyses_dir.glob("*.json")):
+            video_id = path.stem
+            try:
+                yield self.load(video_id)
+            except Exception:
+                # 损坏、编码错误、Schema 不符或权限问题不能拖垮全局检索。
+                continue
 
     # ------------------------------------------------------------------
     # 路径与写入

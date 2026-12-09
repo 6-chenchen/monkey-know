@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import re
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from app.api.dependencies import (
     get_app_settings,
@@ -24,14 +25,19 @@ from app.api.schemas import (
     AnalysisResultResponse,
     AnalyzeAcceptedResponse,
     AnalyzeRequest,
+    FrameListResponse,
+    FrameSummary,
     KnowledgePointSearchItem,
     KnowledgePointSearchResponse,
     TaskStatusResponse,
+    TranscriptSegmentItem,
+    TranscriptSegmentsResponse,
     UploadVideoResponse,
 )
 from app.api.tasks import TaskRegistry, TaskSnapshot
 from app.core.config import Settings
 from app.core.export_service import ExportService
+from app.core.frame_index import add_image_urls, find_frame, load_frames, match_frames_for_interval
 from app.core.ppt_builder import default_output_name
 from app.core.schemas import VIDEO_ID_PATTERN
 from app.core.storage import (
@@ -43,6 +49,12 @@ from app.core.storage import (
     StorageVideoIdMismatchError,
 )
 from app.core.transcript import normalize_for_match
+from app.core.transcript_storage import (
+    TranscriptStorage,
+    TranscriptStorageIOError,
+    TranscriptStorageNotFoundError,
+    TranscriptStorageSchemaError,
+)
 from app.core.video_analysis_service import SUPPORTED_VIDEO_SUFFIXES
 
 logger = logging.getLogger(__name__)
@@ -164,6 +176,97 @@ def _safe_export_path(path: Path, exports_dir: Path) -> Path:
     except ValueError:
         raise ApiError(500, "EXPORT_FAILED", "导出文件路径不合法") from None
     return resolved
+
+
+def _point_matches(point: Any, needle: str) -> bool:
+    fields = [
+        point.name,
+        *point.aliases,
+        *point.tags,
+        point.definition,
+        point.explanation,
+    ]
+    return any(needle in normalize_for_match(value) for value in fields)
+
+
+def _search_item(
+    document: Any,
+    point: Any,
+    frames: list[dict],
+) -> KnowledgePointSearchItem:
+    matched_frames, strategy = match_frames_for_interval(
+        frames,
+        point.start_sec,
+        point.end_sec,
+    )
+    frame_items = [
+        FrameSummary(**item)
+        for item in add_image_urls(matched_frames, document.video_id)
+    ]
+    return KnowledgePointSearchItem(
+        id=point.id,
+        video_id=document.video_id,
+        knowledge_point_id=point.id,
+        name=point.name,
+        definition=point.definition,
+        explanation=point.explanation,
+        start_sec=point.start_sec,
+        end_sec=point.end_sec,
+        tags=point.tags,
+        aliases=point.aliases,
+        evidence_quote=point.evidence.quote,
+        segment_ids=list(point.evidence.segment_ids),
+        frames=frame_items,
+        match_strategy=strategy,
+    )
+
+
+def _parse_segment_ids(raw: str) -> list[int]:
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ApiError(422, "INVALID_SEGMENT_IDS", "segment ids 不能为空")
+    if any(re.fullmatch(r"[0-9]+", part) is None for part in parts):
+        raise ApiError(422, "INVALID_SEGMENT_IDS", "segment id 必须是非负整数")
+    ids = [int(part) for part in parts]
+    if len(set(ids)) != len(ids):
+        raise ApiError(422, "DUPLICATE_SEGMENT_IDS", "segment ids 不能重复")
+    return ids
+
+
+def _parse_range_header(value: str, size: int) -> tuple[int, int]:
+    if not value.startswith("bytes=") or "," in value:
+        raise ApiError(416, "RANGE_NOT_SATISFIABLE", "只支持单个字节范围")
+    spec = value[len("bytes=") :].strip()
+    if "-" not in spec:
+        raise ApiError(416, "RANGE_NOT_SATISFIABLE", "字节范围格式不合法")
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if not start_text:
+            suffix = int(end_text)
+            if suffix <= 0:
+                raise ValueError
+            start = max(0, size - suffix)
+            end = size - 1
+        else:
+            start = int(start_text)
+            end = int(end_text) if end_text else size - 1
+    except ValueError:
+        raise ApiError(416, "RANGE_NOT_SATISFIABLE", "字节范围格式不合法") from None
+    if start < 0 or start >= size or end < start:
+        raise ApiError(416, "RANGE_NOT_SATISFIABLE", "字节范围越界")
+    return start, min(end, size - 1)
+
+
+def _iter_file(path: Path, start: int, length: int) -> Iterator[bytes]:
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = fh.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +416,7 @@ def search_knowledge_points(
     q: str = Query(..., min_length=1, max_length=100),
     limit: int = Query(20, ge=1, le=50),
     offset: int = Query(0, ge=0),
+    settings: Settings = Depends(get_app_settings),
     storage: AnalysisStorage = Depends(get_storage),
     registry: TaskRegistry = Depends(get_task_registry),
 ) -> KnowledgePointSearchResponse:
@@ -322,29 +426,12 @@ def search_knowledge_points(
         raise ApiError(422, "INVALID_QUERY", "查询关键词归一化后为空")
 
     document = _load_document(video_id, registry, storage)
-    matched: list[KnowledgePointSearchItem] = []
-    for point in document.content.knowledge_points:
-        fields = [
-            point.name,
-            *point.aliases,
-            *point.tags,
-            point.definition,
-            point.explanation,
-        ]
-        if any(needle in normalize_for_match(value) for value in fields):
-            matched.append(
-                KnowledgePointSearchItem(
-                    id=point.id,
-                    name=point.name,
-                    definition=point.definition,
-                    explanation=point.explanation,
-                    start_sec=point.start_sec,
-                    end_sec=point.end_sec,
-                    tags=point.tags,
-                    aliases=point.aliases,
-                )
-            )
-
+    frames = load_frames(settings, video_id)
+    matched = [
+        _search_item(document, point, frames)
+        for point in document.content.knowledge_points
+        if _point_matches(point, needle)
+    ]
     total = len(matched)
     page = matched[offset : offset + limit]
     return KnowledgePointSearchResponse(
@@ -352,6 +439,182 @@ def search_knowledge_points(
         query=q,
         total=total,
         items=page,
+        skipped=0,
+    )
+
+
+@router.get(
+    "/knowledge-points",
+    response_model=KnowledgePointSearchResponse,
+)
+def search_all_knowledge_points(
+    q: str = Query(..., min_length=1, max_length=100),
+    limit: int = Query(20, ge=1, le=50),
+    offset: int = Query(0, ge=0),
+    settings: Settings = Depends(get_app_settings),
+    storage: AnalysisStorage = Depends(get_storage),
+) -> KnowledgePointSearchResponse:
+    needle = normalize_for_match(q)
+    if not needle:
+        raise ApiError(422, "INVALID_QUERY", "查询关键词归一化后为空")
+
+    matched: list[KnowledgePointSearchItem] = []
+    for document in storage.iter_documents():
+        frames = load_frames(settings, document.video_id)
+        for point in document.content.knowledge_points:
+            if _point_matches(point, needle):
+                matched.append(_search_item(document, point, frames))
+    matched.sort(key=lambda item: (item.video_id or "", item.start_sec, item.id))
+    total = len(matched)
+    page = matched[offset : offset + limit]
+    return KnowledgePointSearchResponse(
+        video_id=None,
+        query=q,
+        total=total,
+        items=page,
+        skipped=0,
+    )
+
+
+@router.get(
+    "/videos/{video_id}/segments",
+    response_model=TranscriptSegmentsResponse,
+)
+def get_transcript_segments(
+    video_id: str,
+    ids: str = Query(..., min_length=1, max_length=2000),
+    settings: Settings = Depends(get_app_settings),
+) -> TranscriptSegmentsResponse:
+    _validate_video_id(video_id)
+    if _find_video(settings, video_id) is None:
+        raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    segment_ids = _parse_segment_ids(ids)
+    try:
+        transcript = TranscriptStorage(settings=settings).load(video_id)
+    except TranscriptStorageNotFoundError:
+        raise ApiError(404, "TRANSCRIPT_NOT_FOUND", "转录文件不存在") from None
+    except TranscriptStorageSchemaError:
+        raise ApiError(500, "TRANSCRIPT_CORRUPT", "转录文件损坏") from None
+    except TranscriptStorageIOError:
+        raise ApiError(500, "TRANSCRIPT_IO_ERROR", "转录文件读取失败") from None
+    by_id = {segment.id: segment for segment in transcript.segments}
+    missing = [segment_id for segment_id in segment_ids if segment_id not in by_id]
+    if missing:
+        raise ApiError(
+            404,
+            "SEGMENT_NOT_FOUND",
+            f"转录片段不存在: {missing[0]}",
+        )
+    return TranscriptSegmentsResponse(
+        video_id=video_id,
+        items=[
+            TranscriptSegmentItem(
+                id=by_id[segment_id].id,
+                start=by_id[segment_id].start,
+                end=by_id[segment_id].end,
+                text=by_id[segment_id].text,
+            )
+            for segment_id in segment_ids
+        ],
+    )
+
+
+@router.get(
+    "/videos/{video_id}/frames",
+    response_model=FrameListResponse,
+)
+def get_video_frames(
+    video_id: str,
+    start_sec: float | None = Query(None, ge=0),
+    end_sec: float | None = Query(None, ge=0),
+    settings: Settings = Depends(get_app_settings),
+) -> FrameListResponse:
+    _validate_video_id(video_id)
+    if start_sec is not None and end_sec is not None and end_sec < start_sec:
+        raise ApiError(422, "INVALID_FRAME_RANGE", "结束时间不能小于开始时间")
+    frames = load_frames(settings, video_id)
+    if start_sec is not None:
+        frames = [frame for frame in frames if frame["timestamp"] >= start_sec]
+    if end_sec is not None:
+        frames = [frame for frame in frames if frame["timestamp"] <= end_sec]
+    return FrameListResponse(
+        video_id=video_id,
+        items=[FrameSummary(**item) for item in add_image_urls(frames, video_id)],
+    )
+
+
+@router.get("/videos/{video_id}/frames/{frame_id}")
+def get_frame_image(
+    video_id: str,
+    frame_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> FileResponse:
+    _validate_video_id(video_id)
+    try:
+        frame = find_frame(settings, video_id, frame_id)
+    except ValueError:
+        raise ApiError(422, "INVALID_FRAME_ID", "frame_id 不合法") from None
+    if frame is None:
+        raise ApiError(404, "FRAME_NOT_FOUND", "关键帧不存在")
+    return FileResponse(
+        frame["path"],
+        media_type="image/jpeg",
+        filename=f"{frame_id}.jpg",
+    )
+
+
+@router.get("/videos/{video_id}/stream")
+def stream_video(
+    video_id: str,
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> Response:
+    _validate_video_id(video_id)
+    path = _find_video(settings, video_id)
+    if path is None:
+        raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    size = path.stat().st_size
+    if size <= 0:
+        raise ApiError(404, "VIDEO_EMPTY", "视频文件为空")
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    range_header = request.headers.get("range")
+    if not range_header:
+        headers = {
+            "Content-Length": str(size),
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{path.name}"',
+        }
+        return StreamingResponse(
+            _iter_file(path, 0, size),
+            media_type=media_type,
+            headers=headers,
+        )
+    try:
+        start, end = _parse_range_header(range_header, size)
+    except ApiError as exc:
+        if exc.status_code == 416:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{size}"},
+            )
+        raise
+    if start < 0 or end < start:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+    length = end - start + 1
+    headers = {
+        "Content-Length": str(length),
+        "Content-Range": f"bytes {start}-{end}/{size}",
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{path.name}"',
+    }
+    return StreamingResponse(
+        _iter_file(path, start, length),
+        status_code=206,
+        media_type=media_type,
+        headers=headers,
     )
 
 

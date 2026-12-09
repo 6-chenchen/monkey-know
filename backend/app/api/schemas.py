@@ -50,8 +50,16 @@ class AnalysisResultResponse(BaseModel):
     error: ErrorDetail | None = None
 
 
+class FrameSummary(BaseModel):
+    frame_id: str
+    timestamp: float
+    image_url: str
+
+
 class KnowledgePointSearchItem(BaseModel):
     id: str
+    video_id: str | None = None
+    knowledge_point_id: str | None = None
     name: str
     definition: str
     explanation: str
@@ -59,10 +67,32 @@ class KnowledgePointSearchItem(BaseModel):
     end_sec: float
     tags: list[str] = Field(default_factory=list)
     aliases: list[str] = Field(default_factory=list)
+    evidence_quote: str = ""
+    segment_ids: list[int] = Field(default_factory=list)
+    frames: list[FrameSummary] = Field(default_factory=list)
+    match_strategy: str = ""
 
 
 class KnowledgePointSearchResponse(BaseModel):
-    video_id: str
+    video_id: str | None = None
     query: str
     total: int
     items: list[KnowledgePointSearchItem]
+    skipped: int = 0
+
+
+class TranscriptSegmentItem(BaseModel):
+    id: int
+    start: float
+    end: float
+    text: str
+
+
+class TranscriptSegmentsResponse(BaseModel):
+    video_id: str
+    items: list[TranscriptSegmentItem]
+
+
+class FrameListResponse(BaseModel):
+    video_id: str
+    items: list[FrameSummary]

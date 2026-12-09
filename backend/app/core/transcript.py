@@ -35,6 +35,7 @@ __all__ = [
     "compute_transcript_hash",
     "normalize_for_match",
     "normalize_transcript",
+    "load_transcript_payload",
     "segment_span",
     "verify_quote",
 ]
@@ -131,6 +132,57 @@ def compute_transcript_hash(transcript: Transcript) -> str:
         )
         digest.update(canonical.encode("utf-8"))
     return f"sha256:{digest.hexdigest()}"
+
+
+def load_transcript_payload(
+    payload: Mapping[str, Any],
+    *,
+    source_duration_sec: float | None = None,
+) -> Transcript:
+    """读取手工/历史转录：显式映射 ``duration`` 并安全裁剪超长片段。
+
+    只在调用方明确传入该入口时生效；``normalize_transcript`` 的既有严格
+    行为保持不变。原始输入不会被修改。
+    """
+    data = dict(payload)
+    legacy_duration = data.get("duration")
+    if data.get("duration_sec") is None and legacy_duration is not None:
+        data["duration_sec"] = legacy_duration
+
+    effective_duration = source_duration_sec
+    if effective_duration is None:
+        value = data.get("duration_sec")
+        if value is not None:
+            effective_duration = float(value)
+
+    if effective_duration is not None:
+        if not math.isfinite(effective_duration) or effective_duration <= 0:
+            raise TranscriptFormatError("duration_sec 必须是有限正数")
+        raw_segments = data.get("segments")
+        if not isinstance(raw_segments, list):
+            raise TranscriptFormatError("segments 必须是数组")
+        clipped = []
+        for item in raw_segments:
+            if not isinstance(item, Mapping):
+                raise TranscriptFormatError("转录片段必须是对象")
+            segment = dict(item)
+            try:
+                start = float(segment["start"])
+                end = float(segment["end"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise TranscriptFormatError(
+                    "转录片段缺少 start/end 或类型错误"
+                ) from exc
+            if start > effective_duration:
+                # 超出视频时长的片段无法安全回查，直接丢弃。
+                continue
+            if end > effective_duration:
+                segment["end"] = effective_duration
+            clipped.append(segment)
+        data["segments"] = clipped
+        data["duration_sec"] = effective_duration
+
+    return normalize_transcript(data)
 
 
 def normalize_for_match(text: str) -> str:

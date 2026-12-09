@@ -1227,6 +1227,10 @@ class PptBuilder:
                     stage_parts.append("学生：" + "；".join(stage.student_actions))
                 if stage.key_questions:
                     stage_parts.append("提问：" + "；".join(stage.key_questions))
+                if stage.focus:
+                    stage_parts.append("讲解重点：" + stage.focus)
+                if stage.transition:
+                    stage_parts.append("教学衔接：" + stage.transition)
                 parts.append("\n".join(stage_parts))
         return "\n\n".join(parts)
 

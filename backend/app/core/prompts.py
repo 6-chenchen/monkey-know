@@ -141,6 +141,8 @@ _JSON_EXAMPLE_DATA: dict[str, Any] = {
                 "student_actions": ["回答"],
                 "key_questions": ["什么是进程？"],
                 "knowledge_point_ids": ["kp1"],
+                "focus": "建立进程是动态执行过程的初步认识",
+                "transition": "从进程定义过渡到进程与线程的资源边界比较",
             },
             {
                 "id": "st2",
@@ -150,6 +152,8 @@ _JSON_EXAMPLE_DATA: dict[str, Any] = {
                 "student_actions": ["讨论"],
                 "key_questions": ["线程与进程的区别？"],
                 "knowledge_point_ids": ["kp2"],
+                "focus": "比较进程与线程的地址空间和调度单位",
+                "transition": "用对比结论收束本讲",
             },
         ],
     },
@@ -328,6 +332,10 @@ def build_system_prompt() -> str:
         "1. 只依据转录内容，不要补充课程中没有出现的事实、例子或结论。",
         "2. 如果信息不足，宁可少写，不要编造。",
         "3. 示例仅用于展示 JSON 结构，不要照抄示例内容。",
+        "4. lecture_plan.stages 必须结合转录填写 focus（本阶段讲解重点）"
+        "和 transition（与下一阶段的教学衔接）；不要只复述阶段名称。",
+        "5. 每道 quiz 必须直接考查已定义知识点；题干、选项、答案和解析都不得"
+        "引入转录中未出现的教学内容。",
         "",
         "【数量与范围】",
         "1. learning_objectives 至少 1 条，outline 至少 1 节，"
@@ -349,7 +357,8 @@ def build_system_prompt() -> str:
         "- quiz[]：id、knowledge_point_id、type、stem、options（key、text）、"
         "answer、explanation（可选）、difficulty（1-5）",
         "- lecture_plan：total_minutes、stages（id、name、duration_min、"
-        "teacher_actions、student_actions、key_questions、knowledge_point_ids）",
+        "teacher_actions、student_actions、key_questions、knowledge_point_ids、"
+        "focus、transition）",
         "- ppt：deck_title、slides（no、title、bullets、speaker_notes、"
         "knowledge_point_ids、visual_hint）",
         "- misconceptions[]：knowledge_point_id、misconception、correction",

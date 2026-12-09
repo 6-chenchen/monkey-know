@@ -8,6 +8,7 @@ Transcriber/FrameExtractor，避免 run_pipeline 内部无法返回真实时长�
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,7 +23,8 @@ from app.core.schemas import (
 )
 from app.core.storage import AnalysisStorage, StorageConflictError
 from app.core.transcriber import Transcriber
-from app.core.transcript import normalize_transcript
+from app.core.transcript import load_transcript_payload, normalize_transcript
+from app.core.transcript_storage import TranscriptStorage
 from app.core.video_processor import VideoInfo, VideoProcessor
 
 
@@ -68,10 +70,14 @@ class VideoAnalysisService:
         video_processor: Any | None = None,
         transcriber_factory: Callable[[], Any] | None = None,
         frame_extractor: Any | None = None,
+        transcript_storage: Any | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.ai_service = ai_service or AIAnalysisService(settings=self.settings)
         self.storage = storage or AnalysisStorage(settings=self.settings)
+        self.transcript_storage = transcript_storage or TranscriptStorage(
+            settings=self.settings
+        )
 
         # 默认组件跟随 Settings；显式注入的组件保持优先。
         self.video_processor = video_processor or VideoProcessor(
@@ -159,13 +165,16 @@ class VideoAnalysisService:
         transcript = normalize_transcript(raw_transcript)
         self.last_transcript = transcript
 
-        # 5. AI 分析；失败不会进入存储。
+        # 5. AI 前先持久化转录；AI 失败时仍可复用，不依赖 Whisper。
+        self.transcript_storage.save(transcript, overwrite=True)
+
+        # 6. AI 分析；失败不会进入 AnalysisDocument 存储。
         document = self.ai_service.analyze(
             transcript,
             source_duration_sec=info.duration,
         )
 
-        # 6. AI 成功后才保存；保存成功后才发布 last_document/last_storage_path。
+        # 7. AI 成功后保存 AnalysisDocument，并发布最后结果。
         storage_path = self.storage.save(
             document,
             overwrite=overwrite,
@@ -173,6 +182,75 @@ class VideoAnalysisService:
         self.last_document = document
         self.last_storage_path = storage_path
         return document
+
+    def analyze_transcript(
+        self,
+        transcript: Transcript | Mapping[str, Any],
+        *,
+        source_duration_sec: float | None = None,
+        overwrite: bool = False,
+    ) -> AnalysisDocument:
+        """从已有转录直接分析，跳过视频解码、音频提取、Whisper 和关键帧。"""
+        self.last_video_info = None
+        self.last_transcript = None
+        self.last_frames = []
+        self.last_document = None
+        self.last_storage_path = None
+
+        if not isinstance(transcript, Transcript):
+            try:
+                transcript = load_transcript_payload(
+                    transcript,
+                    source_duration_sec=source_duration_sec,
+                )
+            except Exception as exc:
+                raise VideoInputError(f"转录输入不合法: {exc}") from None
+
+        _validate_video_id(transcript.video_id)
+        if source_duration_sec is None:
+            source_duration_sec = transcript.duration_sec
+        if source_duration_sec is None or source_duration_sec <= 0:
+            raise VideoInputError("无法确定有效视频时长")
+
+        # 手工数据最后一段可能略超出视频时长；只在分析副本中裁剪，不改原文件。
+        if transcript.duration_sec is None or transcript.duration_sec > source_duration_sec:
+            transcript = _clip_transcript(transcript, source_duration_sec)
+        elif any(segment.end > source_duration_sec for segment in transcript.segments):
+            transcript = _clip_transcript(transcript, source_duration_sec)
+
+        if not overwrite and self.storage.exists(transcript.video_id):
+            raise StorageConflictError(f"分析文件已存在: {transcript.video_id}")
+
+        self.last_transcript = transcript
+
+        # 先持久化转录；AI 失败时仍保留有效 Transcript，重试无需 Whisper。
+        self.transcript_storage.save(transcript, overwrite=True)
+
+        document = self.ai_service.analyze(
+            transcript,
+            source_duration_sec=source_duration_sec,
+        )
+        storage_path = self.storage.save(document, overwrite=overwrite)
+        self.last_document = document
+        self.last_storage_path = storage_path
+        return document
+
+
+def _clip_transcript(transcript: Transcript, duration: float) -> Transcript:
+    """把超出视频时长的片段结束时间裁剪到视频时长，保留原文与 id。"""
+    segments = []
+    for segment in transcript.segments:
+        if segment.start >= duration:
+            continue
+        end = min(segment.end, duration)
+        if end < segment.start:
+            continue
+        segments.append(segment.model_copy(update={"end": end}))
+    if not segments:
+        raise VideoInputError("转录片段全部超出视频时长")
+    return transcript.model_copy(
+        update={"segments": segments, "duration_sec": duration}
+    )
 
 
 def _validate_video_id(video_id: str) -> None:

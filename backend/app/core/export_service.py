@@ -167,9 +167,17 @@ class ExportService:
         self._add_section_heading(word, "教学流程")
         word.add_paragraph(f"总时长：{plan.total_minutes} 分钟")
 
-        table = word.add_table(rows=1, cols=5)
+        table = word.add_table(rows=1, cols=7)
         table.style = "Table Grid"
-        headers = ["阶段", "时长", "教师动作", "学生动作", "关键提问"]
+        headers = [
+            "阶段",
+            "时长",
+            "教师动作",
+            "学生动作",
+            "关键提问",
+            "讲解重点",
+            "教学衔接",
+        ]
         for index, header in enumerate(headers):
             self._set_cell_text(table.rows[0].cells[index], header, bold=True)
         for stage in plan.stages:
@@ -180,6 +188,8 @@ class ExportService:
                 "；".join(stage.teacher_actions),
                 "；".join(stage.student_actions),
                 "；".join(stage.key_questions),
+                stage.focus,
+                stage.transition,
             ]
             for index, value in enumerate(values):
                 self._set_cell_text(row[index], value)
