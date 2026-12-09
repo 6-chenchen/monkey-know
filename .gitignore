@@ -30,10 +30,13 @@ env/
 data/videos/
 data/models/
 data/frames/
+data/slides/
+data/slides_v2/
 data/transcripts/
 data/analyses/
 data/exports/
 data/outputs/
+docs/handover/artifacts/
 
 # ===== 模型与下载缓存 =====
 .cache/
@@ -43,6 +46,7 @@ models/
 *.onnx
 
 # ===== 日志与临时文件 =====
+.tmp/
 *.log
 *.tmp
 .DS_Store

@@ -29,6 +29,8 @@ from app.api.schemas import (
     FrameSummary,
     KnowledgePointSearchItem,
     KnowledgePointSearchResponse,
+    SlideDeckResponse,
+    SlidePageResponse,
     TaskStatusResponse,
     TranscriptSegmentItem,
     TranscriptSegmentsResponse,
@@ -40,6 +42,16 @@ from app.core.export_service import ExportService
 from app.core.frame_index import add_image_urls, find_frame, load_frames, match_frames_for_interval
 from app.core.ppt_builder import default_output_name
 from app.core.schemas import VIDEO_ID_PATTERN
+from app.core.slide_detector import SlideDetectionError, SlidePageDetector
+from app.core.slide_detector_v2 import SlideDetectionV2Error, SlidePageDetectorV2
+from app.core.slide_ppt_builder import SlidePptError, build_original_ppt, original_output_name
+from app.core.slide_storage import (
+    SlideDeckConflictError,
+    SlideDeckIOError,
+    SlideDeckNotFoundError,
+    SlideDeckSchemaError,
+    SlideStorage,
+)
 from app.core.storage import (
     AnalysisStorage,
     StorageCorruptError,
@@ -56,6 +68,7 @@ from app.core.transcript_storage import (
     TranscriptStorageSchemaError,
 )
 from app.core.video_analysis_service import SUPPORTED_VIDEO_SUFFIXES
+from app.core.video_processor import VideoProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +231,29 @@ def _search_item(
         segment_ids=list(point.evidence.segment_ids),
         frames=frame_items,
         match_strategy=strategy,
+    )
+
+
+def _slide_response(deck: Any) -> SlideDeckResponse:
+    return SlideDeckResponse(
+        video_id=deck.video_id,
+        detection_mode=deck.detection_mode,
+        warnings=list(deck.warnings),
+        pages=[
+            SlidePageResponse(
+                page_id=page.page_id,
+                page_index=page.page_index,
+                start_sec=page.start_sec,
+                end_sec=page.end_sec,
+                timestamp=page.timestamp,
+                image_url=f"/api/v1/videos/{deck.video_id}/slides/{page.page_id}/image",
+                kind=page.kind,
+                source=page.source,
+                confidence=page.confidence,
+                review_required=page.review_required,
+            )
+            for page in deck.pages
+        ],
     )
 
 
@@ -619,6 +655,168 @@ def stream_video(
 
 
 # ---------------------------------------------------------------------------
+# 原课件页面检测 / 截图
+# ---------------------------------------------------------------------------
+@router.post(
+    "/videos/{video_id}/slides/detect",
+    response_model=SlideDeckResponse,
+)
+def detect_slides(
+    video_id: str,
+    overwrite: bool = Query(False),
+    settings: Settings = Depends(get_app_settings),
+) -> SlideDeckResponse:
+    _validate_video_id(video_id)
+    video_path = _find_video(settings, video_id)
+    if video_path is None:
+        raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    slide_storage = SlideStorage(settings=settings)
+    if slide_storage.exists(video_id) and not overwrite:
+        raise ApiError(409, "SLIDES_EXIST", "幻灯片页面数据已存在")
+    try:
+        info = VideoProcessor(
+            audio_out_dir=Path(settings.transcripts_dir) / "audio"
+        ).get_video_info(video_path)
+    except Exception:
+        logger.exception("幻灯片检测读取视频信息失败")
+        raise ApiError(422, "VIDEO_INPUT_INVALID", "无法读取视频信息") from None
+    try:
+        deck = SlidePageDetector(settings=settings).detect(
+            video_path,
+            video_id,
+            info.duration,
+            overwrite=overwrite,
+        )
+    except SlideDeckConflictError:
+        raise ApiError(409, "SLIDES_EXIST", "幻灯片页面数据已存在") from None
+    except SlideDetectionError as exc:
+        logger.warning("幻灯片页面检测失败: %s", type(exc).__name__)
+        raise ApiError(500, "SLIDE_DETECTION_FAILED", "幻灯片页面检测失败") from None
+    return _slide_response(deck)
+
+
+@router.get(
+    "/videos/{video_id}/slides",
+    response_model=SlideDeckResponse,
+)
+def get_slides(
+    video_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> SlideDeckResponse:
+    _validate_video_id(video_id)
+    try:
+        deck = SlideStorage(settings=settings).load(video_id)
+    except SlideDeckNotFoundError:
+        raise ApiError(404, "SLIDES_NOT_FOUND", "幻灯片页面数据不存在") from None
+    except SlideDeckSchemaError:
+        raise ApiError(500, "SLIDES_CORRUPT", "幻灯片页面数据损坏") from None
+    except SlideDeckIOError:
+        raise ApiError(500, "SLIDES_IO_ERROR", "幻灯片页面数据读取失败") from None
+    return _slide_response(deck)
+
+
+@router.get("/videos/{video_id}/slides/{page_id}/image")
+def get_slide_image(
+    video_id: str,
+    page_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> FileResponse:
+    _validate_video_id(video_id)
+    try:
+        image = SlideStorage(settings=settings).resolve_image(video_id, page_id)
+    except SlideDeckNotFoundError:
+        raise ApiError(404, "SLIDE_IMAGE_NOT_FOUND", "页面或页面图片不存在") from None
+    except SlideDeckSchemaError:
+        raise ApiError(422, "INVALID_PAGE_ID", "页面标识不合法") from None
+    except SlideDeckIOError:
+        raise ApiError(500, "SLIDES_IO_ERROR", "幻灯片页面图片读取失败") from None
+    return FileResponse(image, media_type="image/jpeg", filename=image.name)
+
+
+@router.post(
+    "/videos/{video_id}/slides/v2/detect",
+    response_model=SlideDeckResponse,
+)
+def detect_slides_v2(
+    video_id: str,
+    overwrite: bool = Query(False),
+    settings: Settings = Depends(get_app_settings),
+) -> SlideDeckResponse:
+    _validate_video_id(video_id)
+    video_path = _find_video(settings, video_id)
+    if video_path is None:
+        raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    storage_v2 = SlideStorage(
+        settings=settings,
+        slides_dir=settings.slides_v2_dir,
+    )
+    if storage_v2.exists(video_id) and not overwrite:
+        raise ApiError(409, "SLIDES_EXIST", "V2 幻灯片页面数据已存在")
+    try:
+        info = VideoProcessor(
+            audio_out_dir=Path(settings.transcripts_dir) / "audio"
+        ).get_video_info(video_path)
+    except Exception:
+        logger.exception("V2 幻灯片检测读取视频信息失败")
+        raise ApiError(422, "VIDEO_INPUT_INVALID", "无法读取视频信息") from None
+    try:
+        deck = SlidePageDetectorV2(settings=settings).detect(
+            video_path,
+            video_id,
+            info.duration,
+            overwrite=overwrite,
+        )
+    except SlideDetectionV2Error as exc:
+        logger.warning("V2 幻灯片页面检测失败: %s", type(exc).__name__)
+        raise ApiError(500, "SLIDE_V2_DETECTION_FAILED", "V2 幻灯片页面检测失败") from None
+    return _slide_response(deck)
+
+
+@router.get(
+    "/videos/{video_id}/slides/v2",
+    response_model=SlideDeckResponse,
+)
+def get_slides_v2(
+    video_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> SlideDeckResponse:
+    _validate_video_id(video_id)
+    try:
+        deck = SlideStorage(
+            settings=settings,
+            slides_dir=settings.slides_v2_dir,
+        ).load(video_id)
+    except SlideDeckNotFoundError:
+        raise ApiError(404, "SLIDES_NOT_FOUND", "V2 幻灯片页面数据不存在") from None
+    except SlideDeckSchemaError:
+        raise ApiError(500, "SLIDES_CORRUPT", "V2 幻灯片页面数据损坏") from None
+    except SlideDeckIOError:
+        raise ApiError(500, "SLIDES_IO_ERROR", "V2 幻灯片页面数据读取失败") from None
+    return _slide_response(deck)
+
+
+@router.get("/videos/{video_id}/slides/v2/{page_id}/image")
+def get_slide_image_v2(
+    video_id: str,
+    page_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> FileResponse:
+    _validate_video_id(video_id)
+    try:
+        image = SlideStorage(
+            settings=settings,
+            slides_dir=settings.slides_v2_dir,
+        ).resolve_image(video_id, page_id)
+    except SlideDeckNotFoundError:
+        raise ApiError(404, "SLIDE_IMAGE_NOT_FOUND", "页面或页面图片不存在") from None
+    except SlideDeckSchemaError:
+        raise ApiError(422, "INVALID_PAGE_ID", "页面标识不合法") from None
+    except SlideDeckIOError:
+        raise ApiError(500, "SLIDES_IO_ERROR", "幻灯片页面图片读取失败") from None
+    return FileResponse(image, media_type="image/jpeg", filename=image.name)
+
+
+# ---------------------------------------------------------------------------
 # Word / PPT 下载
 # ---------------------------------------------------------------------------
 @router.get("/videos/{video_id}/exports/word")
@@ -658,14 +856,57 @@ def download_word(
 @router.get("/videos/{video_id}/exports/ppt")
 def download_ppt(
     video_id: str,
+    mode: str | None = Query(None, pattern="^(ai|original)$"),
     settings: Settings = Depends(get_app_settings),
     storage: AnalysisStorage = Depends(get_storage),
     registry: TaskRegistry = Depends(get_task_registry),
     export_service: ExportService = Depends(get_export_service),
 ) -> FileResponse:
     _validate_video_id(video_id)
-    document = _load_document(video_id, registry, storage)
     exports_dir = Path(settings.exports_dir)
+    if mode == "original":
+        path = _safe_export_path(
+            exports_dir / original_output_name(video_id),
+            exports_dir,
+        )
+        if not path.is_file():
+            try:
+                deck = SlideStorage(settings=settings).load(video_id)
+                build_original_ppt(
+                    deck,
+                    project_root=settings.project_root,
+                    slides_dir=settings.slides_dir,
+                    output_path=path,
+                    overwrite=False,
+                )
+            except SlideDeckNotFoundError:
+                raise ApiError(
+                    404, "SLIDES_NOT_FOUND", "幻灯片页面数据不存在"
+                ) from None
+            except SlideDeckSchemaError:
+                raise ApiError(500, "SLIDES_CORRUPT", "幻灯片页面数据损坏") from None
+            except SlideDeckIOError:
+                raise ApiError(
+                    500, "SLIDES_IO_ERROR", "幻灯片页面数据读取失败"
+                ) from None
+            except SlidePptError:
+                raise ApiError(
+                    500, "SLIDE_PPT_FAILED", "原始截图 PPT 生成失败"
+                ) from None
+            except FileExistsError:
+                if not path.is_file():
+                    raise ApiError(
+                        500, "SLIDE_PPT_FAILED", "原始截图 PPT 生成失败"
+                    ) from None
+        if not path.is_file():
+            raise ApiError(500, "SLIDE_PPT_FAILED", "原始截图 PPT 生成失败")
+        return FileResponse(
+            path,
+            media_type=_PPT_MEDIA_TYPE,
+            filename=path.name,
+        )
+
+    document = _load_document(video_id, registry, storage)
     path = _safe_export_path(
         exports_dir / default_output_name(document),
         exports_dir,

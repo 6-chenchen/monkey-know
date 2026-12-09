@@ -96,3 +96,23 @@ class TranscriptSegmentsResponse(BaseModel):
 class FrameListResponse(BaseModel):
     video_id: str
     items: list[FrameSummary]
+
+
+class SlidePageResponse(BaseModel):
+    page_id: str
+    page_index: int
+    start_sec: float
+    end_sec: float
+    timestamp: float
+    image_url: str
+    kind: str
+    source: str
+    confidence: float
+    review_required: bool
+
+
+class SlideDeckResponse(BaseModel):
+    video_id: str
+    detection_mode: str
+    pages: list[SlidePageResponse]
+    warnings: list[str] = Field(default_factory=list)

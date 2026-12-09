@@ -67,6 +67,8 @@ ENV_FIELD_MAP: dict[str, str] = {
     "MODELS_DIR": "models_dir",
     "TRANSCRIPTS_DIR": "transcripts_dir",
     "FRAMES_DIR": "frames_dir",
+    "SLIDES_DIR": "slides_dir",
+    "SLIDES_V2_DIR": "slides_v2_dir",
     "ANALYSES_DIR": "analyses_dir",
     "EXPORTS_DIR": "exports_dir",
 }
@@ -171,6 +173,8 @@ class Settings(BaseModel):
     models_dir: Path | None = None
     transcripts_dir: Path | None = None
     frames_dir: Path | None = None
+    slides_dir: Path | None = None
+    slides_v2_dir: Path | None = None
     analyses_dir: Path | None = None
     exports_dir: Path | None = None
 
@@ -191,6 +195,8 @@ class Settings(BaseModel):
         "models_dir",
         "transcripts_dir",
         "frames_dir",
+        "slides_dir",
+        "slides_v2_dir",
         "analyses_dir",
         "exports_dir",
         mode="before",
@@ -222,6 +228,8 @@ class Settings(BaseModel):
             "models_dir": "models",
             "transcripts_dir": "transcripts",
             "frames_dir": "frames",
+            "slides_dir": "slides",
+            "slides_v2_dir": "slides_v2",
             "analyses_dir": "analyses",
             "exports_dir": "exports",
         }

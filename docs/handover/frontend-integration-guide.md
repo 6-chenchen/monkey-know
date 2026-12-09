@@ -305,7 +305,11 @@ docs/handover/api.md
 8. GET  /api/v1/videos/{video_id}/frames/{id}  帧图片
 9. GET  /api/v1/videos/{video_id}/stream       视频播放
 10. GET /api/v1/videos/{video_id}/exports/word 下载 Word
-11. GET /api/v1/videos/{video_id}/exports/ppt  下载 PPT
+11. GET /api/v1/videos/{video_id}/exports/ppt  下载 AI PPT
+12. POST /api/v1/videos/{video_id}/slides/detect 检测原课件页面
+13. GET  /api/v1/videos/{video_id}/slides         查看页面候选
+14. GET  /api/v1/videos/{video_id}/slides/{page_id}/image 查看页面截图
+15. GET  /api/v1/videos/{video_id}/exports/ppt?mode=original 下载图片版 PPT
 ```
 
 ### 上传
@@ -363,6 +367,36 @@ GET /api/v1/videos/{video_id}/exports/ppt
   ```text
   GET /api/v1/videos/{video_id}/stream
   ```
+
+### 原课件页面截图与图片版 PPT
+
+检测（本地 FFmpeg，不调用 AI）：
+
+```text
+POST /api/v1/videos/{video_id}/slides/detect?overwrite=false
+```
+
+读取页面：
+
+```text
+GET /api/v1/videos/{video_id}/slides
+```
+
+页面截图：
+
+```text
+GET /api/v1/videos/{video_id}/slides/{page_id}/image
+```
+
+下载图片版 PPT：
+
+```text
+GET /api/v1/videos/{video_id}/exports/ppt?mode=original
+```
+
+- 默认 `/exports/ppt` 仍下载 AI 总结 PPT；
+- `mode=original` 使用独立文件名，不覆盖 AI PPT；
+- 页面 `kind` 当前为 `unknown`，`review_required=true`，前端不要自动把它当作已确认的 PPT/板书。
 
 ---
 

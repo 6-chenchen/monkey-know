@@ -444,13 +444,153 @@ Content-Type: application/vnd.openxmlformats-officedocument.presentationml.prese
 文件名规则：
 
 ```text
-{video_id}-{清理后的标题}.pptx
+默认（AI 总结）：{video_id}-{清理后的标题}.pptx
+mode=original：{video_id}-original-slides.pptx
 ```
+
+原课件模式：
+
+```text
+GET /videos/{video_id}/exports/ppt?mode=original
+```
+
+- 不带 `mode` 或 `mode=ai` 时保持原有 AI 总结 PPT 行为；
+- `mode=original` 需要先完成 `/slides/detect`；
+- 原课件 PPT 使用独立文件名，不覆盖 AI PPT；
+- 原课件页面只包含视频截图和「原课件截图」/时间戳，不生成可编辑文本；
+- 缺少页面数据、图片或 manifest 损坏时返回明确错误。
 
 错误：
 
-- `404 ANALYSIS_NOT_FOUND`
-- `500 EXPORT_FAILED`
+- `404 SLIDES_NOT_FOUND`
+- `500 SLIDES_CORRUPT`
+- `500 SLIDE_PPT_FAILED`
+- `404 ANALYSIS_NOT_FOUND`（默认 AI 模式）
+
+---
+
+## 13. 原课件页面检测与截图
+
+### 13.1 检测页面
+
+```text
+POST /videos/{video_id}/slides/detect?overwrite=false
+```
+
+- 只使用本地 FFmpeg，不调用 DeepSeek；
+- 从视频识别页面候选；
+- 输出 `data/slides/{video_id}/manifest.json` 和页面截图；
+- 已有数据时默认 `409 SLIDES_EXIST`；
+- `overwrite=true` 才允许重新检测。
+
+成功响应：
+
+```json
+{
+  "video_id": "video_001",
+  "detection_mode": "local",
+  "warnings": ["页面类型未自动分类，需人工复核"],
+  "pages": [
+    {
+      "page_id": "p0001",
+      "page_index": 1,
+      "start_sec": 0.0,
+      "end_sec": 30.0,
+      "timestamp": 2.0,
+      "image_url": "/api/v1/videos/video_001/slides/p0001/image",
+      "kind": "unknown",
+      "source": "video_frame",
+      "confidence": 0.85,
+      "review_required": true
+    }
+  ]
+}
+```
+
+### 13.2 读取页面列表
+
+```text
+GET /videos/{video_id}/slides
+```
+
+返回结构与检测接口相同。
+
+错误：
+
+- `404 SLIDES_NOT_FOUND`
+- `500 SLIDES_CORRUPT`
+- `500 SLIDES_IO_ERROR`
+
+### 13.3 页面截图
+
+```text
+GET /videos/{video_id}/slides/{page_id}/image
+```
+
+成功：
+
+```text
+200 image/jpeg
+```
+
+安全：
+
+- `page_id` 只允许字母、数字、下划线和连字符；
+- 图片必须位于 `data/slides/{video_id}`；
+- 不允许 `../` 或项目外绝对路径。
+
+错误：
+
+- `404 SLIDE_IMAGE_NOT_FOUND`
+- `422 INVALID_PAGE_ID`
+- `500 SLIDES_IO_ERROR`
+
+---
+
+## 14. 第二版原课件页面检测（独立输出）
+
+第二版使用独立目录，不覆盖第一版：
+
+```text
+data/slides_v2/{video_id}/manifest.json
+data/slides_v2/{video_id}/page_0001.jpg
+```
+
+### 14.1 检测
+
+```text
+POST /videos/{video_id}/slides/v2/detect?overwrite=false
+```
+
+- 3 FPS 本地采样；
+- 场景过渡候选 + 稳定帧重锚定；
+- 保留约 0.5–0.67 秒的稳定短页面；
+- 不调用 DeepSeek；
+- 已有 V2 数据时默认 `409 SLIDES_EXIST`。
+
+响应结构与第一版相同，但：
+
+```json
+{
+  "video_id": "video_001",
+  "detection_mode": "local_v2",
+  "pages": []
+}
+```
+
+### 14.2 读取 V2 页面列表
+
+```text
+GET /videos/{video_id}/slides/v2
+```
+
+### 14.3 V2 页面截图
+
+```text
+GET /videos/{video_id}/slides/v2/{page_id}/image
+```
+
+V2 页面目前只支持检测和预览，不参与 `mode=original` PPT 生成；第一版 PPT 行为保持不变。
 
 ---
 
