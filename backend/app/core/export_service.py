@@ -34,7 +34,7 @@ class ExportService:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self.exports_dir = Path(self.settings.data_dir) / "exports"
+        self.exports_dir = self.settings.exports_dir
 
     # ------------------------------------------------------------------
     # 公开接口

@@ -179,6 +179,24 @@ class TestExportService:
         assert path.suffix == ".pptx"
         assert len(Presentation(str(path)).slides) == 9
 
+    def test_word_and_ppt_share_exports_dir(
+        self, sample_document, data_dir
+    ) -> None:
+        custom_exports = data_dir / "custom-exports"
+        settings = Settings(
+            project_root=Path(__file__).resolve().parents[1],
+            data_dir=data_dir,
+            exports_dir=custom_exports,
+        )
+        service = ExportService(settings=settings)
+
+        word_path = service.export_word(sample_document)
+        ppt_path = service.export_ppt(sample_document)
+
+        assert service.exports_dir == custom_exports.resolve()
+        assert word_path.parent == custom_exports.resolve()
+        assert ppt_path.parent == custom_exports.resolve()
+
     def test_invalid_video_id_cannot_escape_exports_dir(
         self, service: ExportService, sample_document
     ) -> None:

@@ -84,10 +84,14 @@ class TestDefaults:
         settings = _load(tmp_path)
 
         assert settings.data_dir == (tmp_path / "data").resolve()
-        assert settings.analyses_dir == (tmp_path / "data" / "analyses").resolve()
+        assert settings.videos_dir == (tmp_path / "data" / "videos").resolve()
+        assert settings.models_dir == (tmp_path / "data" / "models").resolve()
         assert settings.transcripts_dir == (
             tmp_path / "data" / "transcripts"
         ).resolve()
+        assert settings.frames_dir == (tmp_path / "data" / "frames").resolve()
+        assert settings.analyses_dir == (tmp_path / "data" / "analyses").resolve()
+        assert settings.exports_dir == (tmp_path / "data" / "exports").resolve()
 
     def test_transcripts_dir_matches_video_pipeline_default(
         self, tmp_path: Path
@@ -131,12 +135,16 @@ class TestEnvOverrides:
         assert settings.deepseek_thinking == "enabled"
         assert settings.thinking_enabled is True
         assert settings.data_dir == (tmp_path / "storage").resolve()
-        assert settings.analyses_dir == (
-            tmp_path / "storage" / "analyses"
-        ).resolve()
+        assert settings.videos_dir == (tmp_path / "storage" / "videos").resolve()
+        assert settings.models_dir == (tmp_path / "storage" / "models").resolve()
         assert settings.transcripts_dir == (
             tmp_path / "storage" / "transcripts"
         ).resolve()
+        assert settings.frames_dir == (tmp_path / "storage" / "frames").resolve()
+        assert settings.analyses_dir == (
+            tmp_path / "storage" / "analyses"
+        ).resolve()
+        assert settings.exports_dir == (tmp_path / "storage" / "exports").resolve()
 
     def test_env_takes_precedence_over_dotenv(self, tmp_path: Path) -> None:
         env_file = tmp_path / "custom.env"
@@ -356,19 +364,160 @@ class TestPaths:
                 "DATA_DIR": "mydata",
                 "ANALYSES_DIR": "out/analyses",
                 "TRANSCRIPTS_DIR": "tx",
+                "FRAMES_DIR": "mydata/custom/frames",
+                "MODELS_DIR": "custom/models",
+                "EXPORTS_DIR": "custom/exports",
+                "VIDEOS_DIR": "custom/videos",
             },
         )
         assert settings.data_dir == (tmp_path / "mydata").resolve()
         assert settings.analyses_dir == (tmp_path / "out" / "analyses").resolve()
         assert settings.transcripts_dir == (tmp_path / "tx").resolve()
+        assert settings.frames_dir == (tmp_path / "mydata" / "custom" / "frames").resolve()
+        assert settings.models_dir == (tmp_path / "custom" / "models").resolve()
+        assert settings.exports_dir == (tmp_path / "custom" / "exports").resolve()
+        assert settings.videos_dir == (tmp_path / "custom" / "videos").resolve()
 
     def test_absolute_paths_are_preserved(self, tmp_path: Path) -> None:
         absolute = tmp_path / "absolute-data"
         settings = _load(tmp_path, {"DATA_DIR": str(absolute)})
         assert settings.data_dir == absolute.resolve()
 
+    def test_custom_data_dir_derives_all_subdirs(self, tmp_path: Path) -> None:
+        settings = _load(tmp_path, {"DATA_DIR": "custom-data"})
+
+        base = (tmp_path / "custom-data").resolve()
+        assert settings.data_dir == base
+        assert settings.videos_dir == base / "videos"
+        assert settings.models_dir == base / "models"
+        assert settings.transcripts_dir == base / "transcripts"
+        assert settings.frames_dir == base / "frames"
+        assert settings.analyses_dir == base / "analyses"
+        assert settings.exports_dir == base / "exports"
+
     @pytest.mark.parametrize(
-        "name", ["DATA_DIR", "ANALYSES_DIR", "TRANSCRIPTS_DIR"]
+        ("env_name", "field_name", "dirname"),
+        [
+            ("VIDEOS_DIR", "videos_dir", "videos"),
+            ("MODELS_DIR", "models_dir", "models"),
+            ("TRANSCRIPTS_DIR", "transcripts_dir", "transcripts"),
+            ("ANALYSES_DIR", "analyses_dir", "analyses"),
+            ("EXPORTS_DIR", "exports_dir", "exports"),
+        ],
+    )
+    def test_explicit_subdir_overrides_data_dir(
+        self, tmp_path: Path, env_name: str, field_name: str, dirname: str
+    ) -> None:
+        custom = tmp_path / "custom" / dirname
+        settings = _load(
+            tmp_path,
+            {"DATA_DIR": "base", env_name: str(custom)},
+        )
+
+        assert getattr(settings, field_name) == custom.resolve()
+        # 其他未显式配置的目录仍跟随 data_dir。
+        other = "videos_dir" if field_name != "videos_dir" else "transcripts_dir"
+        assert getattr(settings, other) == (tmp_path / "base" / other.split("_")[0]).resolve()
+
+    def test_explicit_frames_inside_data_dir_is_allowed(
+        self, tmp_path: Path
+    ) -> None:
+        data = tmp_path / "base"
+        frames = data / "custom" / "frames"
+        settings = _load(
+            tmp_path,
+            {"DATA_DIR": str(data), "FRAMES_DIR": str(frames)},
+        )
+
+        assert settings.data_dir == data.resolve()
+        assert settings.frames_dir == frames.resolve()
+
+    def test_explicit_frames_outside_data_dir_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        data = tmp_path / "base"
+        outside = tmp_path / "outside"
+
+        with pytest.raises(ConfigError) as excinfo:
+            _load(
+                tmp_path,
+                {"DATA_DIR": str(data), "FRAMES_DIR": str(outside)},
+            )
+
+        message = str(excinfo.value)
+        assert "FRAMES_DIR" in message
+        assert "DATA_DIR" in message
+
+    def test_frames_parent_traversal_is_rejected(self, tmp_path: Path) -> None:
+        data = tmp_path / "base"
+        escaped = data / ".." / "outside"
+
+        with pytest.raises(ConfigError) as excinfo:
+            _load(
+                tmp_path,
+                {"DATA_DIR": str(data), "FRAMES_DIR": str(escaped)},
+            )
+
+        assert "FRAMES_DIR" in str(excinfo.value)
+        assert "DATA_DIR" in str(excinfo.value)
+
+    def test_frames_symlink_escape_is_rejected(self, tmp_path: Path) -> None:
+        data = tmp_path / "data"
+        outside = tmp_path / "outside"
+        data.mkdir()
+        outside.mkdir()
+        link = data / "frames"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"当前环境不支持创建符号链接: {exc}")
+
+        with pytest.raises(ConfigError) as excinfo:
+            _load(
+                tmp_path,
+                {"DATA_DIR": str(data), "FRAMES_DIR": str(link)},
+            )
+
+        assert "FRAMES_DIR" in str(excinfo.value)
+        assert "DATA_DIR" in str(excinfo.value)
+
+    def test_dotenv_loads_new_directory_fields(self, tmp_path: Path) -> None:
+        env_file = tmp_path / "custom.env"
+        env_file.write_text(
+            "\n".join(
+                [
+                    "DATA_DIR=file-data",
+                    "EXPORTS_DIR=file-exports",
+                    "FRAMES_DIR=file-data/frames",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        settings = load_settings(
+            environ={}, env_file=env_file, project_root=tmp_path
+        )
+
+        assert settings.data_dir == (tmp_path / "file-data").resolve()
+        assert settings.exports_dir == (tmp_path / "file-exports").resolve()
+        assert settings.frames_dir == (
+            tmp_path / "file-data" / "frames"
+        ).resolve()
+        assert settings.analyses_dir == (tmp_path / "file-data" / "analyses").resolve()
+        assert settings.models_dir == (tmp_path / "file-data" / "models").resolve()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "DATA_DIR",
+            "VIDEOS_DIR",
+            "MODELS_DIR",
+            "TRANSCRIPTS_DIR",
+            "FRAMES_DIR",
+            "ANALYSES_DIR",
+            "EXPORTS_DIR",
+        ],
     )
     def test_empty_path_is_rejected(
         self, tmp_path: Path, name: str

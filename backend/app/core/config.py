@@ -52,7 +52,7 @@ __all__ = [
 ROOT_ENV_VAR = "MONKEY_KNOW_ROOT"
 DEFAULT_ENV_FILENAME = ".env"
 
-#: ``.env.example`` 中的 11 项，顺序与该文件保持一致
+#: 配置文件中的目录项，顺序便于阅读
 ENV_FIELD_MAP: dict[str, str] = {
     "DEEPSEEK_API_KEY": "deepseek_api_key",
     "DEEPSEEK_BASE_URL": "deepseek_base_url",
@@ -63,8 +63,12 @@ ENV_FIELD_MAP: dict[str, str] = {
     "DEEPSEEK_TEMPERATURE": "deepseek_temperature",
     "DEEPSEEK_THINKING": "deepseek_thinking",
     "DATA_DIR": "data_dir",
-    "ANALYSES_DIR": "analyses_dir",
+    "VIDEOS_DIR": "videos_dir",
+    "MODELS_DIR": "models_dir",
     "TRANSCRIPTS_DIR": "transcripts_dir",
+    "FRAMES_DIR": "frames_dir",
+    "ANALYSES_DIR": "analyses_dir",
+    "EXPORTS_DIR": "exports_dir",
 }
 FIELD_ENV_MAP: dict[str, str] = {
     field_name: env_name for env_name, field_name in ENV_FIELD_MAP.items()
@@ -161,10 +165,14 @@ class Settings(BaseModel):
     deepseek_temperature: float = Field(default=0.2, ge=0, le=2)
     deepseek_thinking: Literal["enabled", "disabled"] = "disabled"
 
-    # 数据目录（相对路径以 project_root 为基准）
+    # 数据目录（显式相对路径以 project_root 为基准；未设置的子目录跟随 data_dir）
     data_dir: Path = Path("data")
-    analyses_dir: Path = Path("data/analyses")
-    transcripts_dir: Path = Path("data/transcripts")
+    videos_dir: Path | None = None
+    models_dir: Path | None = None
+    transcripts_dir: Path | None = None
+    frames_dir: Path | None = None
+    analyses_dir: Path | None = None
+    exports_dir: Path | None = None
 
     @property
     def thinking_enabled(self) -> bool:
@@ -177,9 +185,20 @@ class Settings(BaseModel):
             raise ValueError("不能为空")
         return value
 
-    @field_validator("data_dir", "analyses_dir", "transcripts_dir", mode="before")
+    @field_validator(
+        "data_dir",
+        "videos_dir",
+        "models_dir",
+        "transcripts_dir",
+        "frames_dir",
+        "analyses_dir",
+        "exports_dir",
+        mode="before",
+    )
     @classmethod
     def _non_empty_path(cls, value: object) -> object:
+        if value is None:
+            return None
         if isinstance(value, str) and not value.strip():
             raise ValueError("路径不能为空")
         return value
@@ -192,11 +211,38 @@ class Settings(BaseModel):
         root = root.resolve()
         object.__setattr__(self, "project_root", root)
 
-        for name in ("data_dir", "analyses_dir", "transcripts_dir"):
-            value = getattr(self, name).expanduser()
-            if not value.is_absolute():
-                value = root / value
-            object.__setattr__(self, name, value.resolve())
+        data = self.data_dir.expanduser()
+        if not data.is_absolute():
+            data = root / data
+        data = data.resolve()
+        object.__setattr__(self, "data_dir", data)
+
+        subdir_names = {
+            "videos_dir": "videos",
+            "models_dir": "models",
+            "transcripts_dir": "transcripts",
+            "frames_dir": "frames",
+            "analyses_dir": "analyses",
+            "exports_dir": "exports",
+        }
+        for field_name, dirname in subdir_names.items():
+            value = getattr(self, field_name)
+            if value is None:
+                value = data / dirname
+            else:
+                value = value.expanduser()
+                if not value.is_absolute():
+                    value = root / value
+            object.__setattr__(self, field_name, value.resolve())
+
+        # 关键帧目录必须位于数据根内，避免 VideoAnalysisService 的
+        # FrameExtractor(path_root=data_dir) 在运行期才失败。
+        try:
+            self.frames_dir.relative_to(self.data_dir)
+        except ValueError:
+            raise ConfigError(
+                [("FRAMES_DIR", "必须位于 DATA_DIR 内部")]
+            ) from None
         return self
 
 

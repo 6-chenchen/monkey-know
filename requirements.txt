@@ -6,6 +6,7 @@ click==8.5.1
 colorama==0.4.6
 ctranslate2==4.9.2
 fastapi==0.165.2
+python-multipart==0.0.34
 faster-whisper==1.2.1
 filelock==4.3.3
 flatbuffers==25.12.19

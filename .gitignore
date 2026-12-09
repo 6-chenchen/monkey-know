@@ -28,9 +28,11 @@ env/
 
 # ===== 数据与生成产物 =====
 data/videos/
+data/models/
 data/frames/
 data/transcripts/
 data/analyses/
+data/exports/
 data/outputs/
 
 # ===== 模型与下载缓存 =====
