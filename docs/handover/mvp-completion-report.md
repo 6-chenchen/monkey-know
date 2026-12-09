@@ -3,7 +3,11 @@
 完成时间：2026-12-09（Asia/Shanghai）  
 项目：`E:\monkey-know`
 
+> 产品定位与后续 PPT 生成原则以 [猴知了产品定位与教学资源生成原则](ppt-content-design-principles.md) 为准。本报告记录的是早期 MVP 技术补全，不定义最终课件形态。
+
 > 本轮直接完成后端模块开发与测试。未调用真实 DeepSeek API，未重新运行 Whisper，未重新下载模型，未重新提取音频，未修改 `.env`，未执行 Git add/commit/push。
+
+> 后续原课件截图第一阶段见 `docs/handover/slide-phase1-report.md`（当前测试 412 passed, 2 skipped）。
 
 ---
 
