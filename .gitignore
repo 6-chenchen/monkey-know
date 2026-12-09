@@ -14,6 +14,7 @@ dist/
 .coverage
 coverage.xml
 htmlcov/
+backend/.test-output/
 
 # ===== 虚拟环境 =====
 .venv/
