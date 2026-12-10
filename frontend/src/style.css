@@ -1,0 +1,142 @@
+:root {
+  font-family:
+    Inter, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  color: #172b3a;
+  background: #f4f7fa;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+code {
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  background: #e8eef4;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 0.92em;
+}
+
+#app {
+  min-height: 100vh;
+}
+
+.page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+.hero {
+  width: min(760px, 100%);
+  padding: 56px;
+  border: 1px solid #d8e3ec;
+  border-radius: 20px;
+  background: #ffffff;
+  box-shadow: 0 16px 48px rgba(20, 52, 78, 0.08);
+}
+
+.eyebrow {
+  margin: 0 0 12px;
+  color: #0f766e;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+h1 {
+  margin: 0;
+  color: #174a7e;
+  font-size: clamp(48px, 9vw, 76px);
+  line-height: 1;
+}
+
+.lead {
+  margin: 28px 0 8px;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.description {
+  max-width: 620px;
+  margin: 0;
+  color: #506575;
+  line-height: 1.8;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 28px;
+  padding: 10px 16px;
+  border: 1px solid #bde4d8;
+  border-radius: 999px;
+  color: #0f766e;
+  background: #effaf6;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #0f9f7f;
+}
+
+.meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 32px 0 0;
+}
+
+.meta > div {
+  padding: 14px;
+  border: 1px solid #e1e9ef;
+  border-radius: 10px;
+  background: #fafcfd;
+}
+
+dt {
+  margin-bottom: 8px;
+  color: #6a7c8b;
+  font-size: 12px;
+}
+
+dd {
+  margin: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.hint {
+  margin: 24px 0 0;
+  color: #506575;
+  font-size: 14px;
+  line-height: 1.8;
+}
+
+@media (max-width: 640px) {
+  .page {
+    padding: 16px;
+  }
+
+  .hero {
+    padding: 32px 24px;
+  }
+
+  .meta {
+    grid-template-columns: 1fr;
+  }
+}
