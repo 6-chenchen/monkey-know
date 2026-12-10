@@ -7,6 +7,7 @@ Transcriber/FrameExtractor，避免 run_pipeline 内部无法返回真实时长�
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,6 +17,7 @@ from app.core.ai_service import AIAnalysisService
 from app.core.config import Settings, get_settings
 from app.core.errors import MonkeyKnowError
 from app.core.frame_extractor import FrameExtractor
+from app.core.math_asr_terms import WHISPER_INITIAL_PROMPT
 from app.core.schemas import (
     AnalysisDocument,
     Transcript,
@@ -24,8 +26,11 @@ from app.core.schemas import (
 from app.core.storage import AnalysisStorage, StorageConflictError
 from app.core.transcriber import Transcriber
 from app.core.transcript import load_transcript_payload, normalize_transcript
+from app.core.transcript_anomaly import TranscriptAnomaly, find_transcript_anomalies
 from app.core.transcript_storage import TranscriptStorage
 from app.core.video_processor import VideoInfo, VideoProcessor
+
+logger = logging.getLogger(__name__)
 
 
 SUPPORTED_VIDEO_SUFFIXES = {
@@ -85,11 +90,13 @@ class VideoAnalysisService:
         )
         self.transcriber_factory = transcriber_factory
         # 默认复用同一个 Transcriber；显式 factory 保持“每次 analyze 调用一次”的语义。
-        self._transcriber = (
-            None
-            if transcriber_factory is not None
-            else Transcriber(model_root=self.settings.models_dir)
-        )
+        if transcriber_factory is not None:
+            self._transcriber = None
+        else:
+            self._transcriber = Transcriber(model_root=self.settings.models_dir)
+            # Set after construction for compatibility with injected/legacy
+            # Transcriber-shaped objects that only accept model_root.
+            self._transcriber.initial_prompt = WHISPER_INITIAL_PROMPT
         self.frame_extractor = frame_extractor or FrameExtractor(
             frame_root=self.settings.frames_dir,
             path_root=self.settings.data_dir,
@@ -100,6 +107,7 @@ class VideoAnalysisService:
         self.last_frames: list[dict] = []
         self.last_document: AnalysisDocument | None = None
         self.last_storage_path: Path | None = None
+        self.last_anomalies: list[TranscriptAnomaly] = []
 
     def analyze_video(
         self,
@@ -114,6 +122,7 @@ class VideoAnalysisService:
         self.last_frames = []
         self.last_document = None
         self.last_storage_path = None
+        self.last_anomalies = []
 
         # 1. 任何路径拼接/视频处理前校验 ID。
         _validate_video_id(video_id)
@@ -167,6 +176,7 @@ class VideoAnalysisService:
 
         # 5. AI 前先持久化转录；AI 失败时仍可复用，不依赖 Whisper。
         self.transcript_storage.save(transcript, overwrite=True)
+        self._refresh_anomalies(transcript)
 
         # 6. AI 分析；失败不会进入 AnalysisDocument 存储。
         document = self.ai_service.analyze(
@@ -183,6 +193,14 @@ class VideoAnalysisService:
         self.last_storage_path = storage_path
         return document
 
+    def _refresh_anomalies(self, transcript: Transcript) -> None:
+        """Compute review hints without ever failing the transcription flow."""
+        try:
+            self.last_anomalies = find_transcript_anomalies(transcript)
+        except Exception:
+            logger.exception("转录术语异常检查失败，已跳过，不影响转录")
+            self.last_anomalies = []
+
     def analyze_transcript(
         self,
         transcript: Transcript | Mapping[str, Any],
@@ -196,6 +214,7 @@ class VideoAnalysisService:
         self.last_frames = []
         self.last_document = None
         self.last_storage_path = None
+        self.last_anomalies = []
 
         if not isinstance(transcript, Transcript):
             try:
@@ -225,6 +244,7 @@ class VideoAnalysisService:
 
         # 先持久化转录；AI 失败时仍保留有效 Transcript，重试无需 Whisper。
         self.transcript_storage.save(transcript, overwrite=True)
+        self._refresh_anomalies(transcript)
 
         document = self.ai_service.analyze(
             transcript,

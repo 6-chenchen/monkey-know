@@ -310,6 +310,9 @@ docs/handover/api.md
 13. GET  /api/v1/videos/{video_id}/slides         查看页面候选
 14. GET  /api/v1/videos/{video_id}/slides/{page_id}/image 查看页面截图
 15. GET  /api/v1/videos/{video_id}/exports/ppt?mode=original 下载图片版 PPT
+16. GET  /api/v1/videos                        视频列表
+17. GET  /api/v1/videos/{video_id}             视频详情
+18. DELETE /api/v1/videos/{video_id}           删除单个视频及级联数据
 ```
 
 ### 上传
@@ -397,6 +400,73 @@ GET /api/v1/videos/{video_id}/exports/ppt?mode=original
 - 默认 `/exports/ppt` 仍下载 AI 总结 PPT；
 - `mode=original` 使用独立文件名，不覆盖 AI PPT；
 - 页面 `kind` 当前为 `unknown`，`review_required=true`，前端不要自动把它当作已确认的 PPT/板书。
+
+---
+
+## 6.4 视频目录与管理
+
+视频列表：
+
+```text
+GET /api/v1/videos
+```
+
+返回每个视频的：
+
+```text
+video_id
+filename
+size_bytes
+uploaded_at
+duration_seconds
+format
+status
+has_transcript
+has_frames
+has_analysis
+has_exports
+```
+
+- 默认按上传时间倒序；
+- `status=available` 表示原视频存在；
+- `status=missing` 表示历史元数据仍在但原视频缺失；
+- `status=deleting` 表示删除任务存在，尚未完成；不要显示为正常可用；
+- `has_*` 是按实际文件计算的派生状态。
+
+上传错误码：
+
+- `409 VIDEO_ALREADY_EXISTS`
+- `500 UPLOAD_FAILED`
+- `500 VIDEO_CATALOG_IO`
+- `500 VIDEO_CATALOG_ERROR`
+
+视频详情：
+
+```text
+GET /api/v1/videos/{video_id}
+```
+
+不存在返回 `404 VIDEO_NOT_FOUND`。
+
+删除：
+
+```text
+DELETE /api/v1/videos/{video_id}
+```
+
+前端应：
+
+1. 删除前二次确认；
+2. 显示返回的 `deleted` / `not_deleted` / `errors` / `preserved`；
+3. `status=partial` 对应 HTTP 500，必须读取响应体，不能因为 `response.ok` 为 false 就丢弃删除进度；
+4. partial 后允许再次调用同一个 DELETE 继续清理；
+5. 删除期间调用分析、导出或 slides 检测会返回 `409 VIDEO_DELETING`；
+6. 删除成功后再次 DELETE 返回 `404 VIDEO_NOT_FOUND`（已不存在）；
+7. 删除后重新拉取 `GET /videos`，不要只本地移除列表项。
+
+删除只清理当前 `video_id` 的视频、音频、转录、帧、分析、精确导出和截图；不会删除其他视频或共享模型/配置。无法确认归属的 `{video_id}-*.pptx` 会进入 `preserved` 并保留。
+
+安全部署限制：当前后端没有身份认证/角色权限，删除接口不得直接暴露公网；应通过反向代理、VPN、内网网关或上层管理系统限制访问。
 
 ---
 

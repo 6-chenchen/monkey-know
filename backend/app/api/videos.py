@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from app.api.dependencies import (
     get_app_settings,
@@ -32,9 +32,16 @@ from app.api.schemas import (
     SlideDeckResponse,
     SlidePageResponse,
     TaskStatusResponse,
+    TranscriptAnomalyItem,
+    TranscriptAnomalyResponse,
+    TranscriptSearchItem,
+    TranscriptSearchResponse,
     TranscriptSegmentItem,
     TranscriptSegmentsResponse,
     UploadVideoResponse,
+    VideoDeleteResponse,
+    VideoListResponse,
+    VideoMetadataResponse,
 )
 from app.api.tasks import TaskRegistry, TaskSnapshot
 from app.core.config import Settings
@@ -61,6 +68,8 @@ from app.core.storage import (
     StorageVideoIdMismatchError,
 )
 from app.core.transcript import normalize_for_match
+from app.core.transcript_anomaly import find_transcript_anomalies
+from app.core.transcript_search import search_transcript
 from app.core.transcript_storage import (
     TranscriptStorage,
     TranscriptStorageIOError,
@@ -68,6 +77,15 @@ from app.core.transcript_storage import (
     TranscriptStorageSchemaError,
 )
 from app.core.video_analysis_service import SUPPORTED_VIDEO_SUFFIXES
+from app.core.video_catalog import (
+    VideoAmbiguousError,
+    VideoCatalog,
+    VideoCatalogIOError,
+    VideoCatalogSchemaError,
+    VideoDeleteResult,
+    VideoNotFoundError,
+    build_export_plan,
+)
 from app.core.video_processor import VideoProcessor
 
 logger = logging.getLogger(__name__)
@@ -110,26 +128,40 @@ def _find_video(settings: Settings, video_id: str) -> Path | None:
     return matches[0] if matches else None
 
 
-def cleanup_exports(exports_dir: Path, video_id: str) -> None:
-    """删除当前 video_id 的旧导出；失败时要求任务失败，不得继续分析。"""
+def _ensure_not_deleting(settings: Settings, video_id: str) -> None:
+    """Reject normal API writes while a tombstone owns this video_id."""
+    try:
+        deleting = VideoCatalog(settings=settings).is_deleting(video_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _catalog_error(exc) from None
+    if deleting:
+        raise ApiError(409, "VIDEO_DELETING", "视频正在删除，不能生成新的派生数据")
+
+
+def cleanup_exports(
+    exports_dir: Path,
+    video_id: str,
+    *,
+    document: Any | None = None,
+    analyses_dir: Path | None = None,
+    videos_dir: Path | None = None,
+) -> list[str]:
+    """删除当前 video_id 的确定归属导出；模糊导出返回原因并保留。"""
     base = Path(exports_dir)
     if not base.exists():
-        return
+        return []
     if not base.is_dir():
         raise ExportCleanupError("导出目录不可用")
 
-    exact_names = {f"{video_id}.docx", f"{video_id}.pptx"}
-    prefix = f"{video_id}-"
+    plan = build_export_plan(
+        base,
+        video_id,
+        analyses_dir,
+        videos_dir,
+        document=document,
+    )
     try:
-        for path in base.iterdir():
-            if not path.is_file():
-                continue
-            name = path.name
-            is_current = name in exact_names or (
-                name.startswith(prefix) and name.endswith(".pptx")
-            )
-            if not is_current:
-                continue
+        for path in plan.owned:
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -138,6 +170,9 @@ def cleanup_exports(exports_dir: Path, video_id: str) -> None:
                 raise ExportCleanupError("旧导出文件清理失败") from None
     except OSError:
         raise ExportCleanupError("旧导出文件清理失败") from None
+    if plan.reasons:
+        logger.warning("保留无法确认归属的旧导出: %s", "; ".join(plan.reasons))
+    return plan.reasons
 
 
 def _load_document(
@@ -232,6 +267,24 @@ def _search_item(
         frames=frame_items,
         match_strategy=strategy,
     )
+
+
+def _video_metadata_response(item: Any) -> VideoMetadataResponse:
+    data = item.model_dump()
+    return VideoMetadataResponse(**data)
+
+
+def _catalog_error(exc: Exception) -> ApiError:
+    if isinstance(exc, VideoNotFoundError):
+        return ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    if isinstance(exc, VideoAmbiguousError):
+        return ApiError(409, "VIDEO_AMBIGUOUS", "同一 video_id 存在多个视频文件")
+    if isinstance(exc, VideoCatalogSchemaError):
+        return ApiError(422, "INVALID_VIDEO_ID", "video_id 不合法")
+    if isinstance(exc, VideoCatalogIOError):
+        return ApiError(500, "VIDEO_CATALOG_IO", "视频目录读写失败")
+    logger.exception("视频目录操作失败")
+    return ApiError(500, "VIDEO_CATALOG_ERROR", "视频目录操作失败")
 
 
 def _slide_response(deck: Any) -> SlideDeckResponse:
@@ -371,12 +424,89 @@ async def upload_video(
                 logger.warning("上传临时文件清理失败: %s", temp_path.name)
         await file.close()
 
+    try:
+        VideoCatalog(settings=settings).register_upload(
+            video_id,
+            Path(original_name).name,
+            total,
+            target,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("上传视频元数据写入失败")
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("上传视频元数据失败后清理视频文件失败: %s", target.name)
+        raise _catalog_error(exc) from None
+
     return UploadVideoResponse(
         video_id=video_id,
         filename=Path(original_name).name,
         size_bytes=total,
         status="uploaded",
     )
+
+
+@router.get(
+    "/videos",
+    response_model=VideoListResponse,
+)
+def list_videos(
+    settings: Settings = Depends(get_app_settings),
+) -> VideoListResponse:
+    try:
+        result = VideoCatalog(settings=settings).list_videos()
+    except Exception as exc:  # noqa: BLE001
+        raise _catalog_error(exc) from None
+    return VideoListResponse(
+        items=[_video_metadata_response(item) for item in result.items],
+        total=len(result.items),
+        warnings=result.warnings,
+    )
+
+
+@router.get(
+    "/videos/{video_id}",
+    response_model=VideoMetadataResponse,
+)
+def get_video_metadata(
+    video_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> VideoMetadataResponse:
+    _validate_video_id(video_id)
+    try:
+        item = VideoCatalog(settings=settings).get_video(video_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _catalog_error(exc) from None
+    return _video_metadata_response(item)
+
+
+@router.delete(
+    "/videos/{video_id}",
+    response_model=VideoDeleteResponse,
+)
+def delete_video(
+    video_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> VideoDeleteResponse | JSONResponse:
+    _validate_video_id(video_id)
+    try:
+        result: VideoDeleteResult = VideoCatalog(settings=settings).delete_video(
+            video_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _catalog_error(exc) from None
+    payload = VideoDeleteResponse(
+        video_id=result.video_id,
+        status=result.status,
+        deleted=result.deleted,
+        not_deleted=result.not_deleted,
+        errors=result.errors,
+        preserved=result.preserved,
+    )
+    if result.status == "partial":
+        return JSONResponse(status_code=500, content=payload.model_dump(mode="json"))
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +524,7 @@ def analyze_video(
     registry: TaskRegistry = Depends(get_task_registry),
 ) -> AnalyzeAcceptedResponse:
     _validate_video_id(video_id)
+    _ensure_not_deleting(settings, video_id)
     video_path = _find_video(settings, video_id)
     if video_path is None:
         raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
@@ -556,6 +687,93 @@ def get_transcript_segments(
 
 
 @router.get(
+    "/videos/{video_id}/transcript-search",
+    response_model=TranscriptSearchResponse,
+)
+def search_transcript_content(
+    video_id: str,
+    q: str = Query(..., min_length=1, max_length=100),
+    limit: int = Query(20, ge=1, le=50),
+    offset: int = Query(0, ge=0),
+    settings: Settings = Depends(get_app_settings),
+) -> TranscriptSearchResponse:
+    """Search the original transcript; never invokes AI or rewrites text."""
+    _validate_video_id(video_id)
+    if _find_video(settings, video_id) is None:
+        raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    try:
+        transcript = TranscriptStorage(settings=settings).load(video_id)
+    except TranscriptStorageNotFoundError:
+        raise ApiError(404, "TRANSCRIPT_NOT_FOUND", "转录文件不存在") from None
+    except TranscriptStorageSchemaError:
+        raise ApiError(500, "TRANSCRIPT_CORRUPT", "转录文件损坏") from None
+    except TranscriptStorageIOError:
+        raise ApiError(500, "TRANSCRIPT_IO_ERROR", "转录文件读取失败") from None
+    try:
+        result = search_transcript(
+            transcript,
+            q,
+            settings=settings,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError:
+        raise ApiError(422, "INVALID_QUERY", "查询关键词归一化后为空") from None
+    return TranscriptSearchResponse(
+        video_id=result.video_id,
+        query=result.query,
+        total=result.total,
+        limit=result.limit,
+        offset=result.offset,
+        items=[
+            TranscriptSearchItem(
+                segment_id=item.segment_id,
+                start=item.start,
+                end=item.end,
+                text=item.text,
+                match_strategy=item.match_strategy,
+                matched_terms=item.matched_terms,
+                frames=[FrameSummary(**frame) for frame in item.frames],
+                slide_ids=item.slide_ids,
+            )
+            for item in result.items
+        ],
+    )
+
+
+@router.get(
+    "/videos/{video_id}/transcript-anomalies",
+    response_model=TranscriptAnomalyResponse,
+)
+def get_transcript_anomalies(
+    video_id: str,
+    settings: Settings = Depends(get_app_settings),
+) -> TranscriptAnomalyResponse:
+    """Read-only review hints for possible ASR term errors.
+
+    The original transcript is loaded and never rewritten.  A term hint is not
+    a definitive correction; every item starts in review_status="pending".
+    """
+    _validate_video_id(video_id)
+    if _find_video(settings, video_id) is None:
+        raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
+    try:
+        transcript = TranscriptStorage(settings=settings).load(video_id)
+    except TranscriptStorageNotFoundError:
+        raise ApiError(404, "TRANSCRIPT_NOT_FOUND", "转录文件不存在") from None
+    except TranscriptStorageSchemaError:
+        raise ApiError(500, "TRANSCRIPT_CORRUPT", "转录文件损坏") from None
+    except TranscriptStorageIOError:
+        raise ApiError(500, "TRANSCRIPT_IO_ERROR", "转录文件读取失败") from None
+    anomalies = find_transcript_anomalies(transcript)
+    return TranscriptAnomalyResponse(
+        video_id=video_id,
+        total=len(anomalies),
+        items=[TranscriptAnomalyItem(**item.to_dict()) for item in anomalies],
+    )
+
+
+@router.get(
     "/videos/{video_id}/frames",
     response_model=FrameListResponse,
 )
@@ -667,6 +885,7 @@ def detect_slides(
     settings: Settings = Depends(get_app_settings),
 ) -> SlideDeckResponse:
     _validate_video_id(video_id)
+    _ensure_not_deleting(settings, video_id)
     video_path = _find_video(settings, video_id)
     if video_path is None:
         raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
@@ -743,6 +962,7 @@ def detect_slides_v2(
     settings: Settings = Depends(get_app_settings),
 ) -> SlideDeckResponse:
     _validate_video_id(video_id)
+    _ensure_not_deleting(settings, video_id)
     video_path = _find_video(settings, video_id)
     if video_path is None:
         raise ApiError(404, "VIDEO_NOT_FOUND", "视频不存在")
@@ -828,6 +1048,7 @@ def download_word(
     export_service: ExportService = Depends(get_export_service),
 ) -> FileResponse:
     _validate_video_id(video_id)
+    _ensure_not_deleting(settings, video_id)
     document = _load_document(video_id, registry, storage)
     exports_dir = Path(settings.exports_dir)
     path = _safe_export_path(exports_dir / f"{video_id}.docx", exports_dir)
@@ -863,6 +1084,7 @@ def download_ppt(
     export_service: ExportService = Depends(get_export_service),
 ) -> FileResponse:
     _validate_video_id(video_id)
+    _ensure_not_deleting(settings, video_id)
     exports_dir = Path(settings.exports_dir)
     if mode == "original":
         path = _safe_export_path(

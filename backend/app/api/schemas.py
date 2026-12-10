@@ -24,6 +24,35 @@ class UploadVideoResponse(BaseModel):
     status: Literal["uploaded"] = "uploaded"
 
 
+class VideoMetadataResponse(BaseModel):
+    video_id: str
+    filename: str
+    size_bytes: int
+    uploaded_at: datetime
+    duration_seconds: float | None = None
+    format: str = ""
+    status: Literal["available", "missing", "deleting"]
+    has_transcript: bool
+    has_frames: bool
+    has_analysis: bool
+    has_exports: bool
+
+
+class VideoListResponse(BaseModel):
+    items: list[VideoMetadataResponse]
+    total: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class VideoDeleteResponse(BaseModel):
+    video_id: str
+    status: Literal["deleted", "partial"]
+    deleted: list[str]
+    not_deleted: list[str]
+    errors: list[str]
+    preserved: list[str] = Field(default_factory=list)
+
+
 class AnalyzeRequest(BaseModel):
     overwrite: bool = False
 
@@ -91,6 +120,48 @@ class TranscriptSegmentItem(BaseModel):
 class TranscriptSegmentsResponse(BaseModel):
     video_id: str
     items: list[TranscriptSegmentItem]
+
+
+class TranscriptSearchItem(BaseModel):
+    segment_id: int
+    start: float
+    end: float
+    text: str
+    match_strategy: Literal["exact", "normalized", "normalized_alias"]
+    matched_terms: list[str] = Field(default_factory=list)
+    frames: list[FrameSummary] = Field(default_factory=list)
+    slide_ids: list[str] = Field(default_factory=list)
+
+
+class TranscriptSearchResponse(BaseModel):
+    video_id: str
+    query: str
+    total: int
+    limit: int
+    offset: int
+    items: list[TranscriptSearchItem]
+
+
+class TranscriptAnomalyItem(BaseModel):
+    video_id: str
+    segment_id: int
+    start: float
+    end: float
+    original_text: str
+    suspicious_term: str
+    suggested_term: str
+    reason: str
+    review_status: str
+    context_excerpt: str = ""
+    context_confirmed: bool = False
+    related_frame_ids: list[str] = Field(default_factory=list)
+    related_slide_ids: list[str] = Field(default_factory=list)
+
+
+class TranscriptAnomalyResponse(BaseModel):
+    video_id: str
+    total: int
+    items: list[TranscriptAnomalyItem]
 
 
 class FrameListResponse(BaseModel):

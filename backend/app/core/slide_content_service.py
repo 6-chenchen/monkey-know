@@ -118,10 +118,8 @@ class SlideContentService:
             candidates.append(Path(override))
         candidates.append(Path(self.settings.transcripts_dir) / f"{video_id}.json")
         candidates.append(
-            PROJECT_ROOT
-            / "data"
-            / "transcripts"
-            / "video_001_manual_transcript.json"
+            Path(self.settings.transcripts_dir)
+            / f"{video_id}_manual_transcript.json"
         )
         candidates.append(
             PROJECT_ROOT
@@ -135,11 +133,11 @@ class SlideContentService:
             if path.is_file():
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 try:
-                    transcript = load_transcript_payload(raw, source_duration_sec=560.76)
+                    transcript = load_transcript_payload(raw)
                 except Exception:
                     continue
                 return transcript, str(path)
-        raise SlideContentError("找不到可用 transcript")
+        raise SlideContentError(f"找不到 {video_id} 的 transcript")
 
     def _load_analysis(
         self, video_id: str, override: str | Path | None

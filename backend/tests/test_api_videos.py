@@ -597,6 +597,7 @@ def test_cleanup_exports_is_scoped_to_current_video(tmp_path):
 
     remaining = {path.name for path in exports.iterdir()}
     assert remaining == {
+        "v_001-old-title.pptx",
         "v_001-note.txt",
         "v_0010.docx",
         "v_0010-other.pptx",

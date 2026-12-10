@@ -50,8 +50,12 @@ Content-Type: multipart/form-data
 错误：
 
 - `400 EMPTY_UPLOAD`
+- `409 VIDEO_ALREADY_EXISTS`
 - `413 VIDEO_TOO_LARGE`
 - `415 UNSUPPORTED_VIDEO_TYPE`
+- `500 UPLOAD_FAILED`
+- `500 VIDEO_CATALOG_IO`
+- `500 VIDEO_CATALOG_ERROR`
 
 ---
 
@@ -591,6 +595,212 @@ GET /videos/{video_id}/slides/v2/{page_id}/image
 ```
 
 V2 页面目前只支持检测和预览，不参与 `mode=original` PPT 生成；第一版 PPT 行为保持不变。
+
+---
+
+## 15. 视频目录与管理
+
+视频目录保存在：
+
+```text
+data/videos/index.json
+```
+
+该文件是本地运行数据，已被 `.gitignore` 忽略。已有 `data/videos/*.mp4` 会在首次读取时被扫描并补齐基础元数据；不会自动运行 Whisper 或 AI。
+
+### 15.1 视频列表
+
+```text
+GET /videos
+```
+
+返回：
+
+```json
+{
+  "items": [
+    {
+      "video_id": "v_xxx",
+      "filename": "lesson.mp4",
+      "size_bytes": 123456,
+      "uploaded_at": "2026-12-10T08:00:00Z",
+      "duration_seconds": 560.763,
+      "format": "mp4",
+      "status": "available",
+      "has_transcript": true,
+      "has_frames": true,
+      "has_analysis": false,
+      "has_exports": false
+    }
+  ],
+  "total": 1,
+  "warnings": []
+}
+```
+
+- 默认按 `uploaded_at` 倒序，再按 `video_id` 稳定排序；
+- `status = available`：原视频文件存在；
+- `status = missing`：目录记录存在但原视频文件已缺失；
+- `status = deleting`：该 video_id 正在删除，存在 `data/videos/deletions/{video_id}.json` 删除任务；
+- `has_transcript`：标准 `{video_id}.json` 或明确匹配的 `{video_id}_manual_transcript.json` 存在；
+- `has_frames`：对应帧目录的 manifest 或 jpg 存在；
+- `has_analysis`：`data/analyses/{video_id}.json` 存在；
+- `has_exports`：该 video_id 的精确导出或可确认归属的标题导出存在；
+- 派生状态按实际文件计算，不使用历史任务状态猜测。
+- `status=deleting` 的视频不会显示为 available；详情可返回该状态，重复 DELETE 会继续清理。
+
+目录损坏或单条元数据损坏时：
+
+- 列表仍可返回；
+- 会扫描视频文件补齐；
+- `warnings` 记录损坏/跳过/重建信息；
+- 不会因为一个坏条目导致整个列表失败。
+
+### 15.2 视频详情
+
+```text
+GET /videos/{video_id}
+```
+
+返回单个视频的基础元数据与派生数据状态。
+
+- `status=deleting` 时仍可返回详情，用于前端展示删除中状态；
+- 删除完成后再次调用详情返回 `404 VIDEO_NOT_FOUND`。
+
+错误：
+
+- `404 VIDEO_NOT_FOUND`
+- `422 INVALID_VIDEO_ID`
+- `500 VIDEO_CATALOG_IO`
+- `500 VIDEO_CATALOG_ERROR`
+
+### 15.3 删除视频
+
+```text
+DELETE /videos/{video_id}
+```
+
+删除前校验：
+
+- `video_id` 合法；
+- 目标视频实际存在，或已存在同一 video_id 的删除任务；
+- 同一 `video_id` 不能存在多个视频扩展名；否则返回 `409 VIDEO_AMBIGUOUS`。
+
+删除任务：
+
+```text
+data/videos/deletions/{video_id}.json
+```
+
+- 删除开始前先原子写入 tombstone；
+- 先删派生数据，最后删原视频；
+- 删除失败时保留 tombstone，后续 DELETE 可继续；
+- 服务重启后仍然可以继续；
+- 全部目标清除且目录记录删除后，才删除 tombstone；
+- 删除完成后再次调用 DELETE 返回 `404 VIDEO_NOT_FOUND`（已不存在）。
+
+导出归属规则：
+
+- 精确文件名可清理：
+
+```text
+data/exports/{video_id}.docx
+data/exports/{video_id}.pptx
+data/exports/{video_id}-original-slides.pptx
+```
+
+- 标题式 AI PPT 只有能从当前 video_id 的 AnalysisDocument 计算出唯一默认文件名时才清理；
+- 无 AnalysisDocument、无法确认归属、或与其他 video_id 名称冲突的 `{video_id}-*.pptx` 不删除；
+- 这类文件会进入 `preserved`，不会因为前缀相似误删。
+
+级联删除仅限该 `video_id` 的精确路径：
+
+```text
+原视频：data/videos/{video_id}.*
+音频：data/transcripts/audio/{video_id}.wav
+标准转录：data/transcripts/{video_id}.json
+手工转录：data/transcripts/{video_id}_manual_transcript.json
+关键帧：data/frames/{video_id}/
+分析：data/analyses/{video_id}.json
+精确导出：data/exports/{video_id}.docx
+          data/exports/{video_id}.pptx
+          data/exports/{video_id}-original-slides.pptx
+V1 截图：data/slides/{video_id}/
+V2 截图：data/slides_v2/{video_id}/
+```
+
+不会删除：
+
+- `data/videos/` 父目录；
+- 其他 video_id 的目录或文件；
+- `data/models/`、全局配置、共享缓存；
+- 无法确认归属的导出文件；
+- 符号链接。
+
+成功响应：
+
+```json
+{
+  "video_id": "video_001",
+  "status": "deleted",
+  "deleted": ["video:data/videos/video_001.mp4"],
+  "not_deleted": [],
+  "errors": [],
+  "preserved": []
+}
+```
+
+删除部分失败时返回 HTTP `500`，但 body 仍包含：
+
+```json
+{
+  "video_id": "video_001",
+  "status": "partial",
+  "deleted": [],
+  "not_deleted": [],
+  "errors": ["export:OSError"],
+  "preserved": ["data/exports/video_001-old-title.pptx"]
+}
+```
+
+- `deleted`：本次已删除的项目；
+- `not_deleted`：本次未删除的项目；
+- `errors`：失败原因；
+- `preserved`：由于无法确认归属而有意保留的导出；
+- 客户端应同时读取 `deleted` / `not_deleted` / `errors` / `preserved`；
+- `status=partial` 时 HTTP 为 500，前端不能因为 `response.ok` 为 false 就丢弃 body；
+- 再次 DELETE 同一 video_id 会读取 tombstone 继续清理，而不是因原视频已删而返回 404。
+
+错误：
+
+- `404 VIDEO_NOT_FOUND`
+- `409 VIDEO_AMBIGUOUS`
+- `409 VIDEO_DELETING`（删除期间拒绝新的分析/导出/slides 派生操作）
+- `422 INVALID_VIDEO_ID`
+- `500 VIDEO_CATALOG_IO`
+- `500 VIDEO_CATALOG_ERROR`
+
+删除期间：
+
+- `POST /videos/{video_id}/analyze`、导出下载生成、`slides/detect`、`slides/v2/detect` 会返回 `409 VIDEO_DELETING`；
+- 已有 tombstone 的重复 DELETE 会继续清理；
+- tombstone 丢失/损坏但仍有精确派生数据时，会按白名单目标重建删除任务；
+- 不明归属的标题导出不会触发自动恢复删除；
+- `index.json` 损坏时 finalize 返回 `partial`，保留 tombstone，不会用空索引覆盖现有 metadata；修复 index 后可继续 DELETE。
+
+### 15.4 删除接口的安全部署要求
+
+当前后端没有登录、用户角色或权限中间件；本轮不临时发明不完整身份系统。
+
+因此：
+
+- 删除接口不得直接暴露在公网；
+- 部署时必须在反向代理、VPN、内网网关或上层管理系统中限制访问；
+- 前端不得内置静态 API Key 作为可靠鉴权；
+- 生产环境应在上层网关记录管理员操作审计日志；
+- 本地开发可保留无鉴权工作流，但不得把该配置直接用于公网部署。
+
+这是当前部署限制，不是已完成的鉴权实现。
 
 ---
 

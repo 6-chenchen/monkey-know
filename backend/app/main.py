@@ -45,7 +45,18 @@ def create_app(
             if overwrite:
                 # 清理失败会向上抛 ExportCleanupError，任务变为 failed，
                 # 不会继续调用 analyze_video。
-                cleanup_exports(Path(app_settings.exports_dir), video_id)
+                old_document = None
+                try:
+                    old_document = app_storage.load(video_id)
+                except Exception:
+                    pass
+                cleanup_exports(
+                    Path(app_settings.exports_dir),
+                    video_id,
+                    document=old_document,
+                    analyses_dir=Path(app_settings.analyses_dir),
+                    videos_dir=Path(app_settings.videos_dir),
+                )
             return worker_service.analyze_video(
                 video_path,
                 video_id,
