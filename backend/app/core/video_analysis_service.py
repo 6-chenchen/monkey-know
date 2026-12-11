@@ -97,6 +97,9 @@ class VideoAnalysisService:
             # Set after construction for compatibility with injected/legacy
             # Transcriber-shaped objects that only accept model_root.
             self._transcriber.initial_prompt = WHISPER_INITIAL_PROMPT
+            configured_model_path = getattr(self.settings, "whisper_model_dir", None)
+            if configured_model_path is not None:
+                self._transcriber.model_path = configured_model_path
         self.frame_extractor = frame_extractor or FrameExtractor(
             frame_root=self.settings.frames_dir,
             path_root=self.settings.data_dir,

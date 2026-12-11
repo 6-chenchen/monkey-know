@@ -27,6 +27,9 @@ from app.api.schemas import (
     AnalyzeRequest,
     FrameListResponse,
     FrameSummary,
+    GlobalTranscriptSearchItem,
+    GlobalTranscriptSearchResponse,
+    GlobalTranscriptSearchSkipped,
     KnowledgePointSearchItem,
     KnowledgePointSearchResponse,
     SlideDeckResponse,
@@ -719,25 +722,167 @@ def search_transcript_content(
         )
     except ValueError:
         raise ApiError(422, "INVALID_QUERY", "查询关键词归一化后为空") from None
+
+    def to_item(item) -> TranscriptSearchItem:
+        return TranscriptSearchItem(
+            segment_id=item.segment_id,
+            start=item.start,
+            end=item.end,
+            text=item.text,
+            corrected_text=item.corrected_text,
+            corrections=[
+                {
+                    "original": correction.original,
+                    "corrected": correction.corrected,
+                    "status": correction.status,
+                    "reason": correction.reason,
+                }
+                for correction in item.corrections
+            ],
+            match_strategy=item.match_strategy,
+            matched_terms=item.matched_terms,
+            frames=[FrameSummary(**frame) for frame in item.frames],
+            slide_ids=item.slide_ids,
+        )
+
+    first_match = to_item(result.first_match) if result.first_match else None
     return TranscriptSearchResponse(
         video_id=result.video_id,
         query=result.query,
+        found=first_match is not None,
         total=result.total,
         limit=result.limit,
         offset=result.offset,
-        items=[
-            TranscriptSearchItem(
-                segment_id=item.segment_id,
-                start=item.start,
-                end=item.end,
-                text=item.text,
-                match_strategy=item.match_strategy,
-                matched_terms=item.matched_terms,
-                frames=[FrameSummary(**frame) for frame in item.frames],
-                slide_ids=item.slide_ids,
+        first_match=first_match,
+        items=[to_item(item) for item in result.items],
+    )
+
+
+@router.get(
+    "/transcript-search",
+    response_model=GlobalTranscriptSearchResponse,
+)
+def search_all_transcript_content(
+    q: str = Query(..., min_length=1, max_length=100),
+    limit: int = Query(20, ge=1, le=50),
+    offset: int = Query(0, ge=0),
+    settings: Settings = Depends(get_app_settings),
+) -> GlobalTranscriptSearchResponse:
+    """Search all catalogued videos' formal transcripts, one first match each."""
+    try:
+        catalog = VideoCatalog(settings=settings).list_videos()
+    except Exception as exc:  # noqa: BLE001
+        raise _catalog_error(exc) from None
+
+    def to_item(item) -> TranscriptSearchItem:
+        return TranscriptSearchItem(
+            segment_id=item.segment_id,
+            start=item.start,
+            end=item.end,
+            text=item.text,
+            corrected_text=item.corrected_text,
+            corrections=[
+                {
+                    "original": correction.original,
+                    "corrected": correction.corrected,
+                    "status": correction.status,
+                    "reason": correction.reason,
+                }
+                for correction in item.corrections
+            ],
+            match_strategy=item.match_strategy,
+            matched_terms=item.matched_terms,
+            frames=[FrameSummary(**frame) for frame in item.frames],
+            slide_ids=item.slide_ids,
+        )
+
+    def correction_status(item) -> str:
+        if any(correction.status == "confirmed" for correction in item.corrections):
+            return "confirmed"
+        if any(correction.status == "pending" for correction in item.corrections):
+            return "pending"
+        return "none"
+
+    matches: list[GlobalTranscriptSearchItem] = []
+    skipped: list[GlobalTranscriptSearchSkipped] = []
+    total_matches = 0
+    for entry in catalog.items:
+        if entry.status != "available":
+            skipped.append(
+                GlobalTranscriptSearchSkipped(
+                    video_id=entry.video_id,
+                    video_name=entry.filename,
+                    reason=f"VIDEO_{entry.status.upper()}",
+                )
             )
-            for item in result.items
-        ],
+            continue
+        try:
+            transcript = TranscriptStorage(settings=settings).load(entry.video_id)
+        except TranscriptStorageNotFoundError:
+            skipped.append(
+                GlobalTranscriptSearchSkipped(
+                    video_id=entry.video_id,
+                    video_name=entry.filename,
+                    reason="TRANSCRIPT_NOT_FOUND",
+                )
+            )
+            continue
+        except TranscriptStorageSchemaError:
+            skipped.append(
+                GlobalTranscriptSearchSkipped(
+                    video_id=entry.video_id,
+                    video_name=entry.filename,
+                    reason="TRANSCRIPT_CORRUPT",
+                )
+            )
+            continue
+        except TranscriptStorageIOError:
+            skipped.append(
+                GlobalTranscriptSearchSkipped(
+                    video_id=entry.video_id,
+                    video_name=entry.filename,
+                    reason="TRANSCRIPT_IO_ERROR",
+                )
+            )
+            continue
+        try:
+            result = search_transcript(
+                transcript,
+                q,
+                settings=settings,
+                limit=1,
+                offset=0,
+            )
+        except ValueError:
+            raise ApiError(422, "INVALID_QUERY", "查询关键词归一化后为空") from None
+        if result.first_match is None:
+            continue
+        total_matches += result.total
+        first = result.first_match
+        matches.append(
+            GlobalTranscriptSearchItem(
+                video_id=entry.video_id,
+                video_name=entry.filename,
+                match_count=result.total,
+                correction_status=correction_status(first),
+                first_match=to_item(first),
+            )
+        )
+
+    # Stable and explicit ordering for reproducible pagination.
+    matches.sort(key=lambda item: (item.video_name.casefold(), item.video_id))
+    total = len(matches)
+    page = matches[offset : offset + limit]
+    return GlobalTranscriptSearchResponse(
+        query=q.strip(),
+        found=total > 0,
+        total=total,
+        total_matches=total_matches,
+        limit=limit,
+        offset=offset,
+        items=page,
+        skipped=skipped,
+        warnings=list(catalog.warnings),
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,6 +10,8 @@ from threading import Lock
 from typing import Any, Callable, Literal
 
 from app.api.errors import ApiError, task_error
+
+logger = logging.getLogger(__name__)
 
 TaskStatus = Literal["pending", "processing", "completed", "failed"]
 _MAX_PENDING = 3
@@ -154,6 +157,12 @@ class TaskRegistry:
         try:
             self._analyze(video_path, video_id, overwrite=overwrite)
         except Exception as exc:
+            # Keep the full traceback in server logs for diagnosis; the API
+            # response remains the sanitized code/message below.
+            logger.exception(
+                "后台分析任务失败: video_id=%s",
+                video_id,
+            )
             code, message = task_error(exc)
             with self._lock:
                 record = self._tasks.get(video_id)

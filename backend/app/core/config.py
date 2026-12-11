@@ -65,6 +65,7 @@ ENV_FIELD_MAP: dict[str, str] = {
     "DATA_DIR": "data_dir",
     "VIDEOS_DIR": "videos_dir",
     "MODELS_DIR": "models_dir",
+    "WHISPER_MODEL_DIR": "whisper_model_dir",
     "TRANSCRIPTS_DIR": "transcripts_dir",
     "FRAMES_DIR": "frames_dir",
     "SLIDES_DIR": "slides_dir",
@@ -171,6 +172,7 @@ class Settings(BaseModel):
     data_dir: Path = Path("data")
     videos_dir: Path | None = None
     models_dir: Path | None = None
+    whisper_model_dir: Path | None = None
     transcripts_dir: Path | None = None
     frames_dir: Path | None = None
     slides_dir: Path | None = None
@@ -193,6 +195,7 @@ class Settings(BaseModel):
         "data_dir",
         "videos_dir",
         "models_dir",
+        "whisper_model_dir",
         "transcripts_dir",
         "frames_dir",
         "slides_dir",
@@ -242,6 +245,18 @@ class Settings(BaseModel):
                 if not value.is_absolute():
                     value = root / value
             object.__setattr__(self, field_name, value.resolve())
+
+        # The complete local Whisper model is separate from the HF cache
+        # directory.  Default to data/models/manual-small; an explicit
+        # WHISPER_MODEL_DIR can override it.
+        whisper_value = self.whisper_model_dir
+        if whisper_value is None:
+            whisper_value = self.models_dir / "manual-small"
+        else:
+            whisper_value = whisper_value.expanduser()
+            if not whisper_value.is_absolute():
+                whisper_value = root / whisper_value
+        object.__setattr__(self, "whisper_model_dir", whisper_value.resolve())
 
         # 关键帧目录必须位于数据根内，避免 VideoAnalysisService 的
         # FrameExtractor(path_root=data_dir) 在运行期才失败。

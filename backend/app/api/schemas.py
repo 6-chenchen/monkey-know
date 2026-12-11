@@ -122,12 +122,23 @@ class TranscriptSegmentsResponse(BaseModel):
     items: list[TranscriptSegmentItem]
 
 
+class TranscriptCorrection(BaseModel):
+    original: str
+    corrected: str
+    status: Literal["confirmed", "pending"]
+    reason: str
+
+
 class TranscriptSearchItem(BaseModel):
     segment_id: int
     start: float
     end: float
     text: str
-    match_strategy: Literal["exact", "normalized", "normalized_alias"]
+    corrected_text: str
+    corrections: list[TranscriptCorrection] = Field(default_factory=list)
+    match_strategy: Literal[
+        "exact", "normalized", "normalized_alias", "confirmed_correction"
+    ]
     matched_terms: list[str] = Field(default_factory=list)
     frames: list[FrameSummary] = Field(default_factory=list)
     slide_ids: list[str] = Field(default_factory=list)
@@ -136,10 +147,38 @@ class TranscriptSearchItem(BaseModel):
 class TranscriptSearchResponse(BaseModel):
     video_id: str
     query: str
+    found: bool
     total: int
     limit: int
     offset: int
+    first_match: TranscriptSearchItem | None = None
     items: list[TranscriptSearchItem]
+
+
+class GlobalTranscriptSearchItem(BaseModel):
+    video_id: str
+    video_name: str
+    match_count: int
+    correction_status: Literal["confirmed", "pending", "none"]
+    first_match: TranscriptSearchItem
+
+
+class GlobalTranscriptSearchSkipped(BaseModel):
+    video_id: str
+    video_name: str
+    reason: str
+
+
+class GlobalTranscriptSearchResponse(BaseModel):
+    query: str
+    found: bool
+    total: int
+    total_matches: int
+    limit: int
+    offset: int
+    items: list[GlobalTranscriptSearchItem]
+    skipped: list[GlobalTranscriptSearchSkipped] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class TranscriptAnomalyItem(BaseModel):

@@ -46,6 +46,7 @@ class Transcriber:
         language: str = "zh",
         model_root: str | Path | None = None,
         initial_prompt: str | None = None,
+        model_path: str | Path | None = None,
     ):
         self.model_size = model_size
         self.device = device
@@ -53,6 +54,7 @@ class Transcriber:
         self.language = language
         self.model_root = Path(model_root or PROJECT_ROOT / "data" / "models")
         self.initial_prompt = initial_prompt
+        self.model_path = Path(model_path) if model_path is not None else None
         self._model = None
         self.last_info: dict | None = None
 
@@ -61,12 +63,35 @@ class Transcriber:
             from faster_whisper import WhisperModel
 
             self.model_root.mkdir(parents=True, exist_ok=True)
-            self._model = WhisperModel(
-                self.model_size,
-                device=self.device,
-                compute_type=self.compute_type,
-                download_root=str(self.model_root),
-            )
+            if self.model_path is not None:
+                model_dir = self.model_path.expanduser().resolve()
+                required = (
+                    model_dir / "config.json",
+                    model_dir / "model.bin",
+                    model_dir / "tokenizer.json",
+                    model_dir / "vocabulary.txt",
+                )
+                missing = [path for path in required if not path.is_file()]
+                if missing:
+                    raise FileNotFoundError(
+                        "本地 Whisper 模型不完整，缺少: "
+                        + ", ".join(path.name for path in missing)
+                        + f"（目录: {model_dir}）"
+                    )
+                self._model = WhisperModel(
+                    str(model_dir),
+                    device=self.device,
+                    compute_type=self.compute_type,
+                    download_root=str(self.model_root),
+                    local_files_only=True,
+                )
+            else:
+                self._model = WhisperModel(
+                    self.model_size,
+                    device=self.device,
+                    compute_type=self.compute_type,
+                    download_root=str(self.model_root),
+                )
         return self._model
 
     def transcribe(self, audio_path: str | Path) -> list[dict]:

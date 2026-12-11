@@ -17,6 +17,19 @@ from app.core.slide_storage import (
     SlideStorage,
 )
 from app.core.transcript import normalize_for_match
+from app.core.transcript_anomaly import find_transcript_anomalies
+
+# A frame may be a little before/after a short segment, but a frame from a
+# different part of the lesson must not be presented as the matching frame.
+MAX_NEARBY_FRAME_GAP_SECONDS = 3.0
+
+
+@dataclass(frozen=True)
+class TermCorrection:
+    original: str
+    corrected: str
+    status: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -25,6 +38,8 @@ class TranscriptSearchHit:
     start: float
     end: float
     text: str
+    corrected_text: str
+    corrections: list[TermCorrection]
     match_strategy: str
     matched_terms: list[str]
     frames: list[dict[str, Any]]
@@ -39,6 +54,7 @@ class TranscriptSearchResult:
     limit: int
     offset: int
     items: list[TranscriptSearchHit]
+    first_match: TranscriptSearchHit | None
 
 
 def _alias_terms(query_norm: str) -> list[tuple[str, str]]:
@@ -98,10 +114,29 @@ def search_transcript(
     frames = load_frames(settings, transcript.video_id)
     slides = _load_slides(settings, transcript.video_id)
     aliases = _alias_terms(query_norm)
+    corrections_by_segment: dict[int, list[TermCorrection]] = {}
+    for anomaly in find_transcript_anomalies(transcript):
+        corrections_by_segment.setdefault(anomaly.segment_id, []).append(
+            TermCorrection(
+                original=anomaly.suspicious_term,
+                corrected=anomaly.suggested_term,
+                status="confirmed" if anomaly.context_confirmed else "pending",
+                reason=anomaly.reason,
+            )
+        )
     hits: list[TranscriptSearchHit] = []
     for segment in sorted(transcript.segments, key=lambda item: (item.start, item.id)):
         text = segment.text
         text_norm = normalize_for_match(text)
+        corrections = corrections_by_segment.get(segment.id, [])
+        # Only confirmed corrections contribute to the display/alias copy.
+        # The original transcript text is never mutated.
+        corrected_text = text
+        for correction in corrections:
+            if correction.status == "confirmed":
+                corrected_text = corrected_text.replace(
+                    correction.original, correction.corrected
+                )
         strategy: str | None = None
         matched_terms: list[str] = []
         if raw_query and raw_query in text:
@@ -113,22 +148,44 @@ def search_transcript(
         else:
             for alias_norm, alias_label in aliases:
                 if alias_norm and alias_norm in text_norm:
-                    strategy = "normalized_alias"
+                    confirmed = any(
+                        correction.original == alias_label
+                        and correction.status == "confirmed"
+                        for correction in corrections
+                    )
+                    strategy = (
+                        "confirmed_correction"
+                        if confirmed
+                        else "normalized_alias"
+                    )
                     matched_terms.append(alias_label)
                     break
         if strategy is None:
             continue
-        matched_frames, _frame_strategy = match_frames_for_interval(
+        matched_frames, frame_strategy = match_frames_for_interval(
             frames,
             segment.start,
             segment.end,
         )
+        if frame_strategy == "nearest" and matched_frames:
+            frame_timestamp = float(matched_frames[0]["timestamp"])
+            gap = max(
+                0.0,
+                float(segment.start) - frame_timestamp,
+                frame_timestamp - float(segment.end),
+            )
+            if gap > MAX_NEARBY_FRAME_GAP_SECONDS:
+                # Do not attach an unrelated frame just because it is the
+                # nearest one in a sparse manifest.
+                matched_frames = []
         hits.append(
             TranscriptSearchHit(
                 segment_id=segment.id,
                 start=segment.start,
                 end=segment.end,
                 text=text,
+                corrected_text=corrected_text,
+                corrections=corrections,
                 match_strategy=strategy,
                 matched_terms=matched_terms,
                 frames=add_image_urls(matched_frames, transcript.video_id),
@@ -144,4 +201,5 @@ def search_transcript(
         limit=limit,
         offset=offset,
         items=hits[offset : offset + limit],
+        first_match=hits[0] if hits else None,
     )

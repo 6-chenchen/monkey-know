@@ -433,6 +433,67 @@ offset 可选，>=0，默认 0
 {"error":{"code":"INVALID_QUERY","message":"查询关键词归一化后为空"}}
 ```
 
+## 8a. 全视频库转录检索
+
+```text
+GET /api/v1/transcript-search?q=外心&limit=20&offset=0
+```
+
+遍历视频目录中 `status=available` 的视频；已存在正式 transcript 的才参与匹配。  
+每个视频只返回该视频内 `start` 最小的一条 `first_match`。  
+`limit` / `offset` 分页的是**命中视频**，不是 segment 匹配记录。
+
+```json
+{
+  "query": "外心",
+  "found": true,
+  "total": 1,
+  "total_matches": 11,
+  "limit": 20,
+  "offset": 0,
+  "items": [
+    {
+      "video_id": "video_002",
+      "video_name": "video_002.mp4",
+      "match_count": 11,
+      "correction_status": "confirmed",
+      "first_match": {
+        "segment_id": 10,
+        "start": 37.6,
+        "end": 39.2,
+        "text": "形的外星",
+        "corrected_text": "形的外心",
+        "corrections": [
+          {
+            "original": "外星",
+            "corrected": "外心",
+            "status": "confirmed",
+            "reason": "几何语境下“外星”与“外心”同音/近音，需人工确认"
+          }
+        ],
+        "match_strategy": "confirmed_correction",
+        "matched_terms": ["外星"],
+        "frames": [],
+        "slide_ids": []
+      }
+    }
+  ],
+  "skipped": [
+    {
+      "video_id": "video_007",
+      "video_name": "video_007.mp4",
+      "reason": "TRANSCRIPT_NOT_FOUND"
+    }
+  ],
+  "warnings": []
+}
+```
+
+- 视频按 `video_name`（不区分大小写）、再按 `video_id` 稳定排序；
+- 转录未完成的视频不进入 `items`，而是进入 `skipped`，不能当作“无匹配”；
+- `frames=[]` 表示没有符合时间范围/邻近范围的关键帧，不伪造时间戳；
+- 原有单视频接口 `GET /api/v1/videos/{video_id}/transcript-search` 保持兼容。
+
 ## 9. 全局知识点检索
 
 ```text
@@ -777,24 +838,47 @@ offset 可选，>=0，默认 0
 {
   "video_id": "video_002",
   "query": "外心",
+  "found": true,
   "total": 11,
   "limit": 20,
   "offset": 0,
+  "first_match": {
+    "segment_id": 10,
+    "start": 37.6,
+    "end": 39.2,
+    "text": "形的外星",
+    "corrected_text": "形的外星",
+    "corrections": [
+      {
+        "original": "外星",
+        "corrected": "外心",
+        "status": "pending",
+        "reason": "上下文不足，仅提示候选"
+      }
+    ],
+    "match_strategy": "normalized_alias",
+    "matched_terms": ["外星"],
+    "frames": [],
+    "slide_ids": []
+  },
   "items": [
     {
       "segment_id": 10,
       "start": 37.6,
       "end": 39.2,
       "text": "形的外星",
-      "match_strategy": "normalized_alias",
-      "matched_terms": ["外星"],
-      "frames": [
+      "corrected_text": "形的外星",
+      "corrections": [
         {
-          "frame_id": "f000011467",
-          "timestamp": 11.467,
-          "image_url": "/api/v1/videos/video_002/frames/f000011467"
+          "original": "外星",
+          "corrected": "外心",
+          "status": "pending",
+          "reason": "上下文不足，仅提示候选"
         }
       ],
+      "match_strategy": "normalized_alias",
+      "matched_terms": ["外星"],
+      "frames": [],
       "slide_ids": []
     },
     {
@@ -817,13 +901,27 @@ offset 可选，>=0，默认 0
 }
 ```
 
+`first_match` 是**全量匹配中按 `start` 排序的第一条**，即使请求带 `offset` 也不会变成当前分页的第一条。
+
 ### match_strategy
 
 ```text
-exact             原文直接包含查询词
-normalized        NFKC、去空白/标点后命中
-normalized_alias  已知 ASR 错字别名命中（例：外星 ↔ 外心）
+exact                    原文直接包含查询词
+normalized               NFKC、去空白/标点后命中
+normalized_alias        已知 ASR 错字别名命中，但纠错仍为 pending
+confirmed_correction    上下文确认的术语纠错命中
 ```
+
+每个 item 保留：
+
+```text
+text              原始 transcript 文本，禁止修改
+corrected_text    仅在 corrections.status=confirmed 时应用替换，否则等于 text
+corrections[]      original / corrected / status / reason
+```
+
+`confirmed_correction` 的 `corrected_text` 只用于检索展示，不会写回 transcript。  
+`normalized_alias` 的 `corrections[].status` 为 `pending`，前端不得显示为已确认纠正。
 
 别名匹配只用于查询提示，**不会修改 transcript**。  
 返回的 `text` 永远是原始转录文本；`slide_ids` 没有课件数据时为 `[]`。
@@ -834,9 +932,11 @@ normalized_alias  已知 ASR 错字别名命中（例：外星 ↔ 外心）
 {
   "video_id": "video_002",
   "query": "不存在的词",
+  "found": false,
   "total": 0,
   "limit": 20,
   "offset": 0,
+  "first_match": null,
   "items": []
 }
 ```
